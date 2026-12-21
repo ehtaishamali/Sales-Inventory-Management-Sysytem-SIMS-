@@ -1,0 +1,23 @@
+ALTER TABLE `bank_reconciliation_items` MODIFY COLUMN `cleared` tinyint NOT NULL DEFAULT 0;--> statement-breakpoint
+ALTER TABLE `branches` MODIFY COLUMN `is_default` tinyint NOT NULL DEFAULT 0;--> statement-breakpoint
+ALTER TABLE `branches` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `brands` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `chart_of_accounts` MODIFY COLUMN `is_system_account` tinyint NOT NULL DEFAULT 0;--> statement-breakpoint
+ALTER TABLE `chart_of_accounts` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `contact_addresses` MODIFY COLUMN `is_default` tinyint NOT NULL DEFAULT 0;--> statement-breakpoint
+ALTER TABLE `contacts` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `discounts` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `expense_categories` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `financial_accounts` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `inventory_categories` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `notifications` MODIFY COLUMN `is_read` tinyint NOT NULL DEFAULT 0;--> statement-breakpoint
+ALTER TABLE `payment_methods` MODIFY COLUMN `affects_cash` tinyint NOT NULL DEFAULT 0;--> statement-breakpoint
+ALTER TABLE `payment_methods` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `product_variants` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `products` MODIFY COLUMN `is_taxable` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `products` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `roles` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `tax_rates` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `units` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `user_permissions` MODIFY COLUMN `is_allowed` tinyint NOT NULL DEFAULT 1;--> statement-breakpoint
+ALTER TABLE `warehouses` MODIFY COLUMN `status` tinyint NOT NULL DEFAULT 1;

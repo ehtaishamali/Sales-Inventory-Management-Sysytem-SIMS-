@@ -1,0 +1,429 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link, useLocation } from "wouter";
+import {
+  ArrowRight, BookOpen, Boxes, ChartNoAxesCombined, ChevronDown, ChevronLeft,
+  ChevronRight, ClipboardList, FileText, LayoutDashboard, Menu, Package, Plus,
+  Search, ShieldCheck, ShoppingCart, Store, Users, Wallet, X,
+} from "lucide-react";
+import { startLogin } from "@/const";
+import { trpc } from "@/lib/trpc";
+import { toast } from "sonner";
+
+type ModuleKey = "dashboard" | "inventory" | "sales" | "purchases" | "contacts" | "day-book" | "expenses" | "accounting" | "administration";
+
+const modules = [
+  { id: "dashboard", label: "Dashboard", path: "/", icon: LayoutDashboard, group: "WORKSPACE" },
+  { id: "inventory", label: "Inventory", path: "/inventory", icon: Package, group: "WORKSPACE" },
+  { id: "sales", label: "Sales & POS", path: "/sales", icon: ShoppingCart, group: "WORKSPACE" },
+  { id: "purchases", label: "Purchases", path: "/purchases", icon: ClipboardList, group: "WORKSPACE" },
+  { id: "contacts", label: "Contacts", path: "/contacts", icon: Users, group: "WORKSPACE" },
+  { id: "day-book", label: "Day Book", path: "/day-book", icon: BookOpen, group: "FINANCE" },
+  { id: "expenses", label: "Expenses", path: "/expenses", icon: FileText, group: "FINANCE" },
+  { id: "accounting", label: "Accounting", path: "/accounting", icon: ChartNoAxesCombined, group: "FINANCE" },
+  { id: "administration", label: "Administration", path: "/administration", icon: ShieldCheck, group: "SYSTEM" },
+] as const;
+
+const descriptions: Record<ModuleKey, { title: string; subtitle: string; singular: string }> = {
+  dashboard: { title: "Business overview", subtitle: "Live figures from your default branch.", singular: "record" },
+  inventory: { title: "Products & inventory", subtitle: "Products, stock levels, and reorder needs.", singular: "product" },
+  sales: { title: "Sales & POS", subtitle: "Sales invoices and customer balances.", singular: "sale" },
+  purchases: { title: "Purchases", subtitle: "Supplier invoices and payables.", singular: "purchase" },
+  contacts: { title: "Customers & suppliers", subtitle: "Contact profiles and customer credit limits.", singular: "contact" },
+  "day-book": { title: "Day Book", subtitle: "Posted cash and bank journal activity.", singular: "entry" },
+  expenses: { title: "Expenses", subtitle: "Expense submissions and approval status.", singular: "expense" },
+  accounting: { title: "Accounting", subtitle: "Posted journals and trial balance.", singular: "journal" },
+  administration: { title: "Administration", subtitle: "Branch configuration and access roles.", singular: "setting" },
+};
+
+const money = (value: string | number | null | undefined) => new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", minimumFractionDigits: 2,
+}).format(Number(value ?? 0));
+const dateText = (value: string | Date | null | undefined) => value
+  ? new Date(value).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })
+  : "—";
+const routeToModule = (path: string): ModuleKey => modules.find(module => module.path === path)?.id ?? "dashboard";
+
+export default function Home() {
+  const [location, setLocation] = useLocation();
+  const active = routeToModule(location);
+  const info = descriptions[active];
+  const [collapsed, setCollapsed] = useState(false);
+  const [mobileNav, setMobileNav] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const me = trpc.auth.me.useQuery();
+  const signedIn = Boolean(me.data);
+  const utils = trpc.useUtils();
+
+  const summary = trpc.erp.dashboard.summary.useQuery(undefined, { enabled: signedIn });
+  const inventory = trpc.erp.inventory.list.useQuery({ search: search || undefined }, { enabled: signedIn && (active === "inventory" || active === "dashboard") });
+  const inventoryOptions = trpc.erp.inventory.options.useQuery(undefined, { enabled: signedIn && active === "inventory" });
+  const contacts = trpc.erp.contacts.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "contacts" });
+  const sales = trpc.erp.sales.list.useQuery({ search: search || undefined }, { enabled: signedIn && (active === "sales" || active === "dashboard") });
+  const saleOptions = trpc.erp.sales.options.useQuery(undefined, { enabled: signedIn && active === "sales" });
+  const purchases = trpc.erp.purchases.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "purchases" });
+  const purchaseOptions = trpc.erp.purchases.options.useQuery(undefined, { enabled: signedIn && active === "purchases" });
+  const expenses = trpc.erp.expenses.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "expenses" });
+  const expenseOptions = trpc.erp.expenses.options.useQuery(undefined, { enabled: signedIn && active === "expenses" });
+  const dayBook = trpc.erp.dayBook.list.useQuery(undefined, { enabled: signedIn && active === "day-book" });
+  const accounts = trpc.erp.dayBook.accounts.useQuery(undefined, { enabled: signedIn && active === "day-book" });
+  const journals = trpc.erp.accounting.journals.useQuery(undefined, { enabled: signedIn && active === "accounting" });
+  const trialBalance = trpc.erp.accounting.trialBalance.useQuery(undefined, { enabled: signedIn && active === "accounting" });
+  const administration = trpc.erp.administration.overview.useQuery(undefined, {
+    enabled: signedIn && me.data?.role === "admin" && active === "administration",
+  });
+
+  const invalidateWorkspace = async () => {
+    await Promise.all([
+      utils.erp.dashboard.summary.invalidate(),
+      utils.erp.inventory.list.invalidate(),
+      utils.erp.contacts.list.invalidate(),
+      utils.erp.sales.list.invalidate(),
+      utils.erp.purchases.list.invalidate(),
+      utils.erp.expenses.list.invalidate(),
+    ]);
+  };
+  const productCreate = trpc.erp.inventory.create.useMutation({
+    onSuccess: async () => { toast.success("Product added"); setCreateOpen(false); await invalidateWorkspace(); },
+    onError: error => toast.error(error.message),
+  });
+  const contactCreate = trpc.erp.contacts.create.useMutation({
+    onSuccess: async () => { toast.success("Contact added"); setCreateOpen(false); await utils.erp.contacts.list.invalidate(); },
+    onError: error => toast.error(error.message),
+  });
+  const saleCreate = trpc.erp.sales.createDraft.useMutation({
+    onSuccess: async () => { toast.success("Sales invoice saved as a draft"); setCreateOpen(false); await utils.erp.sales.list.invalidate(); },
+    onError: error => toast.error(error.message),
+  });
+  const purchaseCreate = trpc.erp.purchases.createDraft.useMutation({
+    onSuccess: async () => { toast.success("Purchase invoice saved as a draft"); setCreateOpen(false); await utils.erp.purchases.list.invalidate(); },
+    onError: error => toast.error(error.message),
+  });
+  const expenseCreate = trpc.erp.expenses.createPending.useMutation({
+    onSuccess: async () => { toast.success("Expense submitted for approval"); setCreateOpen(false); await utils.erp.expenses.list.invalidate(); },
+    onError: error => toast.error(error.message),
+  });
+
+  useEffect(() => { setMobileNav(false); setSearch(""); }, [location]);
+  const lowStock = useMemo(
+    () => (inventory.data ?? []).filter(product => Number(product.quantityOnHand) <= Number(product.minimumStock)).slice(0, 5),
+    [inventory.data],
+  );
+  const canCreate = ["inventory", "sales", "purchases", "contacts", "expenses"].includes(active);
+  const anyLoading = active === "inventory" ? inventory.isLoading
+    : active === "sales" ? sales.isLoading
+      : active === "purchases" ? purchases.isLoading
+        : active === "contacts" ? contacts.isLoading
+          : active === "expenses" ? expenses.isLoading
+            : active === "day-book" ? dayBook.isLoading
+              : active === "accounting" ? journals.isLoading || trialBalance.isLoading
+                : active === "administration" ? administration.isLoading
+                  : summary.isLoading;
+  const currentError = active === "inventory" ? inventory.error
+    : active === "sales" ? sales.error
+      : active === "purchases" ? purchases.error
+        : active === "contacts" ? contacts.error
+          : active === "expenses" ? expenses.error
+            : active === "day-book" ? dayBook.error
+              : active === "accounting" ? journals.error ?? trialBalance.error
+                : active === "administration" ? administration.error
+                  : summary.error;
+
+  const onSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    if (active === "inventory") {
+      productCreate.mutate({
+        sku: String(data.get("sku") ?? ""),
+        productName: String(data.get("productName") ?? ""),
+        categoryId: Number(data.get("categoryId")),
+        unitId: Number(data.get("unitId")),
+        barcode: String(data.get("barcode") ?? "") || undefined,
+        description: String(data.get("description") ?? "") || undefined,
+        purchasePrice: Number(data.get("purchasePrice")),
+        sellingPrice: Number(data.get("sellingPrice")),
+        minimumStock: Number(data.get("minimumStock") || 0),
+      });
+    } else if (active === "contacts") {
+      contactCreate.mutate({
+        contactType: String(data.get("contactType")) as "CUSTOMER" | "SUPPLIER" | "BOTH",
+        contactName: String(data.get("contactName") ?? ""),
+        companyName: String(data.get("companyName") ?? "") || undefined,
+        phone: String(data.get("phone") ?? "") || undefined,
+        email: String(data.get("email") ?? ""),
+        taxNumber: String(data.get("taxNumber") ?? "") || undefined,
+        creditLimit: Number(data.get("creditLimit") || 0),
+      });
+    } else if (active === "sales") {
+      saleCreate.mutate({
+        customerId: Number(data.get("customerId")) || undefined,
+        lines: [{ productId: Number(data.get("productId")), quantity: Number(data.get("quantity")) }],
+      });
+    } else if (active === "purchases") {
+      purchaseCreate.mutate({
+        supplierId: Number(data.get("supplierId")),
+        lines: [{ productId: Number(data.get("productId")), quantity: Number(data.get("quantity")) }],
+      });
+    } else if (active === "expenses") {
+      expenseCreate.mutate({
+        categoryId: Number(data.get("categoryId")),
+        expenseDate: String(data.get("expenseDate")),
+        description: String(data.get("description") ?? ""),
+        totalAmount: Number(data.get("totalAmount")),
+      });
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <button className={`mobile-scrim ${mobileNav ? "show" : ""}`} aria-label="Close navigation" onClick={() => setMobileNav(false)} />
+      <aside className={`sidebar ${collapsed ? "is-collapsed" : ""} ${mobileNav ? "mobile-open" : ""}`}>
+        <div className="brand-row">
+          <button className="brand" onClick={() => setLocation("/")} aria-label="SIMS dashboard home">
+            <span className="brand-mark"><i /><i /><i /></span>
+            {!collapsed && <span className="brand-words"><b>SIMS</b><small>Sales &amp; Inventory</small></span>}
+          </button>
+          <button className="collapse-button" onClick={() => setCollapsed(value => !value)} aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}>
+            {collapsed ? <ChevronRight size={15} /> : <ChevronLeft size={15} />}
+          </button>
+        </div>
+        <div className="workspace-switcher">
+          <span className="workspace-store"><Store size={16} /></span>
+          {!collapsed && <><span className="workspace-copy"><b>SIMS</b><small>Default branch</small></span><ChevronDown size={14} /></>}
+        </div>
+        <nav className="module-nav" aria-label="Main navigation">
+          {["WORKSPACE", "FINANCE", "SYSTEM"].map(group => <div className="nav-group" key={group}>
+            {!collapsed && <div className="nav-heading">{group}</div>}
+            {modules.filter(item => item.group === group).map(item => {
+              const Icon = item.icon;
+              return <Link href={item.path} key={item.id} className={`nav-item ${active === item.id ? "active" : ""}`} title={collapsed ? item.label : undefined}>
+                <Icon size={17} strokeWidth={1.8} />{!collapsed && <span>{item.label}</span>}
+              </Link>;
+            })}
+          </div>)}
+        </nav>
+        <div className="sidebar-foot"><span className="online-dot" />{!collapsed && <span>{me.isLoading ? "Checking session…" : signedIn ? "Database connected" : "Sign-in required"}</span>}</div>
+      </aside>
+
+      <div className="main-column">
+        <header className="topbar">
+          <button className="mobile-menu icon-button" onClick={() => setMobileNav(true)} aria-label="Open navigation"><Menu size={19} /></button>
+          <div className="breadcrumbs"><span>SIMS</span><ChevronRight size={15} /><b>{info.title}</b></div>
+          <div className="top-actions">
+            <label className="global-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search this module…" aria-label="Search current module" /></label>
+            <button className="profile-button" onClick={() => signedIn ? toast.message(me.data?.email || me.data?.name || "Signed in") : startLogin()}>
+              <span className="profile-label"><b>{me.data?.name || "Sign in"}</b><small>{me.data?.email || "Authentication required"}</small></span>
+            </button>
+          </div>
+        </header>
+
+        <main className="main-content">
+          <div className="page-heading subpage-heading">
+            <div><div className="eyebrow">SIMS&nbsp; / &nbsp;{active.toUpperCase()}</div><h1>{info.title}</h1><p>{info.subtitle}</p></div>
+            {canCreate && <button className="button button-primary" onClick={() => setCreateOpen(true)}><Plus size={17} />Add {info.singular}</button>}
+          </div>
+          {!signedIn && <div className="panel notice-panel" role="status">
+            <b>Sign in to load live ERP data</b>
+            <p>These module screens read from your database and require an authenticated account.</p>
+            <button className="button button-primary" onClick={startLogin}>Sign in <ArrowRight size={15} /></button>
+          </div>}
+          {signedIn && currentError && <div className="panel notice-panel error-panel" role="alert">
+            <b>Could not load {info.title.toLowerCase()}</b><p>{currentError.message}</p>
+          </div>}
+          {signedIn && anyLoading && <div className="panel table-empty" role="status">Loading live {info.title.toLowerCase()}…</div>}
+          {signedIn && !anyLoading && !currentError && active === "dashboard" && (
+            <Dashboard summary={summary.data} sales={sales.data ?? []} lowStock={lowStock} onView={setLocation} />
+          )}
+          {signedIn && !anyLoading && !currentError && active === "inventory" && (
+            <section className="panel module-panel">
+              <PanelTitle title="Product catalog" subtitle={`${inventory.data?.length ?? 0} products · stock for the default branch`} />
+              <DataTable headers={["SKU", "PRODUCT", "CATEGORY", "ON HAND", "MINIMUM", "SELLING PRICE"]} empty="No products found. Add your first product.">
+                {(inventory.data ?? []).map(row => <tr key={row.productId}>
+                  <td className="strong-cell">{row.sku}</td><td><b>{row.productName}</b><small className="record-detail">{row.unitSymbol}{row.barcode ? ` · ${row.barcode}` : ""}</small></td>
+                  <td>{row.categoryName}</td><td>{row.quantityOnHand} {Number(row.quantityOnHand) <= Number(row.minimumStock) && <StatusBadge status="Reorder" />}</td>
+                  <td>{row.minimumStock}</td><td>{money(row.sellingPrice)}</td>
+                </tr>)}
+              </DataTable>
+            </section>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "contacts" && (
+            <section className="panel module-panel">
+              <PanelTitle title="Contacts" subtitle={`${contacts.data?.length ?? 0} customers and suppliers`} />
+              <DataTable headers={["CODE", "NAME", "TYPE", "PHONE", "EMAIL", "CREDIT LIMIT"]} empty="No contacts found. Add a customer or supplier.">
+                {(contacts.data ?? []).map(row => <tr key={row.contactId}>
+                  <td className="strong-cell">{row.contactCode}</td><td><b>{row.contactName}</b>{row.companyName && <small className="record-detail">{row.companyName}</small>}</td>
+                  <td><StatusBadge status={row.contactType} /></td><td>{row.phone || "—"}</td><td>{row.email || "—"}</td><td>{row.creditLimit == null ? "—" : money(row.creditLimit)}</td>
+                </tr>)}
+              </DataTable>
+            </section>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "sales" && (
+            <section className="panel module-panel">
+              <PanelTitle title="Sales invoices" subtitle="New invoices are saved as drafts and do not change stock or accounting balances." />
+              <DataTable headers={["INVOICE", "CUSTOMER", "DATE", "TOTAL", "PAID", "DUE", "STATUS"]} empty="No sales invoices found.">
+                {(sales.data ?? []).map(row => <tr key={row.saleId}>
+                  <td className="strong-cell">{row.invoiceNumber}</td><td>{row.customerName || "Walk-in customer"}</td><td>{dateText(row.saleDate)}</td>
+                  <td>{money(row.grandTotal)}</td><td>{money(row.paidAmount)}</td><td>{money(row.dueAmount)}</td><td><StatusBadge status={row.saleStatus} /></td>
+                </tr>)}
+              </DataTable>
+            </section>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "purchases" && (
+            <section className="panel module-panel">
+              <PanelTitle title="Purchase invoices" subtitle="Draft invoices are recorded without updating stock or payables." />
+              <DataTable headers={["INVOICE", "SUPPLIER", "DATE", "TOTAL", "PAID", "DUE", "STATUS"]} empty="No purchase invoices found.">
+                {(purchases.data ?? []).map(row => <tr key={row.purchaseId}>
+                  <td className="strong-cell">{row.invoiceNumber}</td><td>{row.supplierName}</td><td>{dateText(row.purchaseDate)}</td>
+                  <td>{money(row.grandTotal)}</td><td>{money(row.paidAmount)}</td><td>{money(row.dueAmount)}</td><td><StatusBadge status={row.purchaseStatus} /></td>
+                </tr>)}
+              </DataTable>
+            </section>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "expenses" && (
+            <section className="panel module-panel">
+              <PanelTitle title="Expenses" subtitle="Submissions remain pending until an accounting approval/posting workflow is configured." />
+              <DataTable headers={["REFERENCE", "DATE", "CATEGORY", "DESCRIPTION", "AMOUNT", "APPROVAL"]} empty="No expenses found.">
+                {(expenses.data ?? []).map(row => <tr key={row.expenseId}>
+                  <td className="strong-cell">{row.expenseNumber}</td><td>{dateText(row.expenseDate)}</td><td>{row.categoryName}</td>
+                  <td>{row.description}</td><td>{money(row.totalAmount)}</td><td><StatusBadge status={row.approvalStatus} /></td>
+                </tr>)}
+              </DataTable>
+            </section>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "day-book" && (
+            <section className="panel module-panel">
+              <PanelTitle title="Posted financial activity" subtitle={`Financial accounts: ${(accounts.data ?? []).map(account => `${account.name} (${money(account.balance)})`).join(" · ") || "none configured"}`} />
+              <DataTable headers={["DATE", "REFERENCE", "SOURCE", "ACCOUNT", "DEBIT", "CREDIT"]} empty="No posted day-book transactions found.">
+                {(dayBook.data ?? []).map((row, index) => <tr key={`${row.journalId}-${row.financialAccountId}-${index}`}>
+                  <td>{dateText(row.transactionDate)}</td><td className="strong-cell">{row.referenceNumber}</td><td>{row.sourceType || row.description || "Journal"}</td>
+                  <td>{row.accountName}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td>
+                </tr>)}
+              </DataTable>
+            </section>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "accounting" && (
+            <div className="accounting-workspace">
+              <section className="panel module-panel"><PanelTitle title="Trial balance" subtitle="Posted journals only" />
+                <DataTable headers={["CODE", "ACCOUNT", "DEBIT", "CREDIT"]} empty="No chart of accounts found.">
+                  {(trialBalance.data ?? []).map(row => <tr key={row.accountId}><td className="strong-cell">{row.accountCode}</td><td>{row.accountName}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td></tr>)}
+                </DataTable>
+              </section>
+              <section className="panel module-panel"><PanelTitle title="Journal entries" subtitle={`${journals.data?.length ?? 0} entries`} />
+                <DataTable headers={["DATE", "JOURNAL", "SOURCE", "DESCRIPTION", "DEBIT", "CREDIT", "STATUS"]} empty="No journals found.">
+                  {(journals.data ?? []).map(row => <tr key={row.journalId}>
+                    <td>{dateText(row.journalDate)}</td><td className="strong-cell">{row.journalNumber}</td><td>{row.sourceType || "Manual"}</td><td>{row.description || "—"}</td>
+                    <td>{money(row.debitTotal)}</td><td>{money(row.creditTotal)}</td><td><StatusBadge status={row.postingStatus} /></td>
+                  </tr>)}
+                </DataTable>
+              </section>
+            </div>
+          )}
+          {signedIn && !anyLoading && !currentError && active === "administration" && (
+            <section className="panel module-panel">
+              {me.data?.role !== "admin"
+                ? <div className="table-empty"><b>Administrator access required</b><small>Your account does not have permission to view system configuration.</small></div>
+                : <><PanelTitle title="Branches" subtitle={`Signed in as ${administration.data?.user.name || administration.data?.user.email || "administrator"}`} />
+                  <DataTable headers={["CODE", "BRANCH", "STATUS", "DEFAULT"]} empty="No branches configured.">
+                    {(administration.data?.branches ?? []).map(row => <tr key={row.id}><td className="strong-cell">{row.code}</td><td>{row.name}</td><td><StatusBadge status={row.status ? "Active" : "Inactive"} /></td><td>{row.isDefault ? "Yes" : "No"}</td></tr>)}
+                  </DataTable>
+                  <PanelTitle title="Access roles" subtitle="Configured role names" />
+                  <div className="role-list">{(administration.data?.roles ?? []).map(role => <span className="status-badge" key={role.roleId}>{role.roleName}</span>)}</div>
+                </>}
+            </section>
+          )}
+          <footer className="content-footer"><span>SIMS&nbsp; · &nbsp;Sales &amp; Inventory Management</span><span>{signedIn ? "Live database data" : "Awaiting authentication"}</span></footer>
+        </main>
+      </div>
+
+      {createOpen && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) setCreateOpen(false); }}>
+        <section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="create-title">
+          <div className="modal-header"><div><div className="eyebrow">DATABASE ENTRY</div><h2 id="create-title">Add {info.singular}</h2><p>{active === "sales" || active === "purchases" ? "This creates a draft only; stock and ledger balances are unchanged." : "This saves to the active branch database."}</p></div>
+            <button className="icon-button" onClick={() => setCreateOpen(false)} aria-label="Close dialog"><X size={18} /></button>
+          </div>
+          <form onSubmit={onSubmit} className="record-form">
+            {active === "inventory" && <>
+              <label>Product name<input name="productName" required maxLength={200} /></label>
+              <div className="form-two"><label>SKU<input name="sku" required maxLength={100} /></label><label>Barcode<input name="barcode" maxLength={100} /></label></div>
+              <div className="form-two"><label>Category<select name="categoryId" required defaultValue="">{(inventoryOptions.data?.categories ?? []).map(row => <option value={row.id} key={row.id}>{row.name}</option>)}</select></label>
+                <label>Unit<select name="unitId" required defaultValue="">{(inventoryOptions.data?.units ?? []).map(row => <option value={row.id} key={row.id}>{row.name} ({row.symbol})</option>)}</select></label></div>
+              <div className="form-two"><label>Purchase price<input name="purchasePrice" type="number" step="0.01" min="0" required /></label><label>Selling price<input name="sellingPrice" type="number" step="0.01" min="0" required /></label></div>
+              <label>Minimum stock<input name="minimumStock" type="number" step="0.001" min="0" defaultValue="0" /></label>
+              <label>Description<input name="description" maxLength={2000} /></label>
+            </>}
+            {active === "contacts" && <>
+              <label>Contact type<select name="contactType"><option value="CUSTOMER">Customer</option><option value="SUPPLIER">Supplier</option><option value="BOTH">Customer and supplier</option></select></label>
+              <label>Contact name<input name="contactName" required maxLength={200} /></label>
+              <label>Company name<input name="companyName" maxLength={200} /></label>
+              <div className="form-two"><label>Phone<input name="phone" maxLength={30} /></label><label>Email<input name="email" type="email" maxLength={150} /></label></div>
+              <div className="form-two"><label>Tax number<input name="taxNumber" maxLength={100} /></label><label>Credit limit<input name="creditLimit" type="number" min="0" step="0.01" defaultValue="0" /></label></div>
+            </>}
+            {active === "sales" && <>
+              <label>Customer<select name="customerId" defaultValue=""><option value="">Walk-in customer</option>{(saleOptions.data?.customers ?? []).map(row => <option value={row.id} key={row.id}>{row.name}</option>)}</select></label>
+              <label>Product<select name="productId" required defaultValue="">{(saleOptions.data?.products ?? []).map(row => <option value={row.id} key={row.id}>{row.sku} · {row.name} · {money(row.price)}</option>)}</select></label>
+              <label>Quantity<input name="quantity" type="number" step="0.001" min="0.001" defaultValue="1" required /></label>
+            </>}
+            {active === "purchases" && <>
+              <label>Supplier<select name="supplierId" required defaultValue="">{(purchaseOptions.data?.suppliers ?? []).map(row => <option value={row.id} key={row.id}>{row.name}</option>)}</select></label>
+              <label>Product<select name="productId" required defaultValue="">{(purchaseOptions.data?.products ?? []).map(row => <option value={row.id} key={row.id}>{row.sku} · {row.name} · {money(row.cost)}</option>)}</select></label>
+              <label>Quantity<input name="quantity" type="number" step="0.001" min="0.001" defaultValue="1" required /></label>
+            </>}
+            {active === "expenses" && <>
+              <label>Category<select name="categoryId" required defaultValue="">{(expenseOptions.data ?? []).map(row => <option value={row.id} key={row.id}>{row.name}</option>)}</select></label>
+              <div className="form-two"><label>Date<input name="expenseDate" type="date" defaultValue={new Date().toISOString().slice(0, 10)} required /></label><label>Amount<input name="totalAmount" type="number" step="0.01" min="0.01" required /></label></div>
+              <label>Description<input name="description" maxLength={255} required /></label>
+            </>}
+            <div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setCreateOpen(false)}>Cancel</button>
+              <button type="submit" className="button button-primary" disabled={productCreate.isPending || contactCreate.isPending || saleCreate.isPending || purchaseCreate.isPending || expenseCreate.isPending}>
+                <Plus size={16} />Save {info.singular}
+              </button></div>
+          </form>
+        </section>
+      </div>}
+    </div>
+  );
+}
+
+function Dashboard({ summary, sales, lowStock, onView }: {
+  summary?: { sales: { count: number; total: number }; purchases: { count: number; total: number }; expenses: { count: number; total: number }; products: number; contacts: number };
+  sales: { saleId: number; invoiceNumber: string; customerName: string | null; saleDate: string; grandTotal: string; saleStatus: string }[];
+  lowStock: { productId: number; productName: string; sku: string; quantityOnHand: number; minimumStock: string }[];
+  onView: (path: string) => void;
+}) {
+  return <>
+    <section className="kpi-grid" aria-label="Live branch metrics">
+      <Kpi label="Finalized sales" value={money(summary?.sales.total)} note={`${summary?.sales.count ?? 0} invoices`} icon={ShoppingCart} />
+      <Kpi label="Finalized purchases" value={money(summary?.purchases.total)} note={`${summary?.purchases.count ?? 0} invoices`} icon={Boxes} />
+      <Kpi label="Approved expenses" value={money(summary?.expenses.total)} note={`${summary?.expenses.count ?? 0} expenses`} icon={FileText} />
+      <Kpi label="Products / contacts" value={`${summary?.products ?? 0} / ${summary?.contacts ?? 0}`} note="Active records" icon={Users} />
+    </section>
+    <section className="lower-grid">
+      <article className="panel sales-panel"><PanelTitle title="Recent sales" subtitle="Latest invoices in the default branch" action={<button className="text-link" onClick={() => onView("/sales")}>View sales</button>} />
+        <DataTable headers={["INVOICE", "CUSTOMER", "DATE", "AMOUNT", "STATUS"]} empty="No sales invoices yet.">
+          {sales.slice(0, 5).map(row => <tr key={row.saleId}><td className="strong-cell">{row.invoiceNumber}</td><td>{row.customerName || "Walk-in customer"}</td><td>{dateText(row.saleDate)}</td><td>{money(row.grandTotal)}</td><td><StatusBadge status={row.saleStatus} /></td></tr>)}
+        </DataTable>
+      </article>
+      <article className="panel stock-panel"><PanelTitle title="Stock watch" subtitle="Products at or below reorder level" action={<button className="text-link" onClick={() => onView("/inventory")}>Inventory</button>} />
+        {lowStock.length ? lowStock.map(row => <div className="stock-item" key={row.productId}><div><b>{row.productName}</b><small>{row.sku}</small></div><span className="stock-badge urgent"><i />{row.quantityOnHand} on hand</span></div>)
+          : <div className="table-empty"><small>No items are at their reorder threshold.</small></div>}
+      </article>
+    </section>
+  </>;
+}
+
+function Kpi({ label, value, note, icon: Icon }: { label: string; value: string; note: string; icon: typeof Wallet }) {
+  return <article className="panel kpi-card"><div className="kpi-top"><span>{label}</span><span className="kpi-icon"><Icon size={16} /></span></div><strong>{value}</strong><div className="kpi-foot"><span>{note}</span></div></article>;
+}
+
+function PanelTitle({ title, subtitle, action }: { title: string; subtitle: string; action?: React.ReactNode }) {
+  return <div className="panel-heading table-title"><div><h2>{title}</h2><p>{subtitle}</p></div>{action}</div>;
+}
+
+function DataTable({ headers, empty, children }: { headers: string[]; empty: string; children: React.ReactNode }) {
+  const rows = Array.isArray(children) ? children.filter(Boolean) : children ? [children] : [];
+  return <div className="records-table-wrap"><table className="data-table records-table"><thead><tr>{headers.map(header => <th key={header}>{header}</th>)}</tr></thead>
+    <tbody>{rows.length ? rows : <tr><td className="table-empty" colSpan={headers.length}>{empty}</td></tr>}</tbody></table></div>;
+}
+
+function StatusBadge({ status }: { status: string }) {
+  return <span className={`status-badge ${status.toLowerCase().replaceAll("_", "-")}`}><i />{status.replaceAll("_", " ")}</span>;
+}

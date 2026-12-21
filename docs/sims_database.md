@@ -1,0 +1,199 @@
+# SIMS Database Architecture
+
+## Overview
+
+SIMS uses MySQL 8+, InnoDB, `utf8mb4`, additive migrations, BIGINT surrogate keys, DECIMAL money fields, foreign-key constraints, and audit timestamps. The existing `users` and `business_records` tables are preserved. New tables are additive and are defined in `drizzle/0002_complete_sims_schema.sql`; test seed data is in `drizzle/0003_sims_seed_data.sql`.
+
+The central accounting engine owns official financial truth. Operational transactions create a `journal_entries` header and balanced `journal_lines`. The inventory engine owns stock truth through `stock_balances` plus immutable `stock_movements`. Draft transactions do not post stock or accounting entries.
+
+## Application integration
+
+The Drizzle definitions and relations are maintained in `drizzle/schema.ts` and `drizzle/relations.ts`. The registered migration journal is the source of deployment order; `drizzle-kit generate` currently reports no schema drift.
+
+The authenticated `erp` tRPC router backs the module screens in `Home.tsx`:
+
+- Dashboard summary; inventory options, product list and product creation.
+- Contact list and creation, including customer/supplier profile rows.
+- Sales and purchase lists, options and draft creation.
+- Expense list/options and pending-expense creation.
+- Day Book posted activity and financial accounts; accounting journals and trial balance; administration overview.
+
+These are database-backed reads and limited creation flows, not complete transaction posting. Sales and purchase creation remains draft-only, and expenses remain pending approval; none of these flows changes stock or posts accounting entries. Posting, payment, returns and reversals must be implemented atomically with the stock and double-entry rules above before enabling those workflows.
+
+## Module map
+
+- **Administration:** branches, roles, permissions, user roles, user permissions, company settings, fiscal years, payment methods, tax rates, audit logs, notifications and backups.
+- **Contacts:** unified contacts, customer/supplier profiles and addresses.
+- **Inventory:** categories, brands, units, products, variants, warehouses, stock balances, movements, opening stock, transfers and adjustments.
+- **Sales/POS:** sales, items, discounts, POS sessions, POS transactions, receipts, returns, refunds and credit notes.
+- **Purchases:** purchase orders, purchase invoices, goods receipts, purchase items, supplier payments, returns, refunds and debit notes.
+- **Accounting:** account groups, chart of accounts, periods, financial accounts, journals, journal lines and reconciliations.
+- **Expenses:** categories, expenses, attachments, recurring expenses and payments.
+- **Day Book:** posted account-transaction reports, manual account transfers, register sessions and journal-linked daybook entries.
+
+## Core relationships
+
+- `branches` owns users' branch assignments, warehouses and branch-scoped transactions.
+- `users` → `user_roles` → `roles`; `roles` → `role_permissions` → `permissions`; users may also receive direct scoped permissions.
+- `contacts` has one optional `customer_profiles` or `supplier_profiles` record.
+- `inventory_categories`, `brands`, `units` are independent masters for `products`; `products` optionally has `product_variants`.
+- `warehouses` and products/variants own a unique `stock_balances` row per warehouse/item combination.
+- `stock_movements` records every posted stock effect and identifies its operational source by `reference_type`/`reference_id`.
+- `purchase_orders` have many items and can precede `purchase_invoices` and `goods_receipts`.
+- `purchase_invoices` have many items/payments and generate supplier payables and stock increases after finalization.
+- `purchase_returns` reverse purchase values and optionally produce refunds or debit notes.
+- `sales` have many items/payments and belong to a warehouse and optional customer profile.
+- Sales decrease stock and create receivables for credit amounts after finalization.
+- `sales_returns` and approved restock items reverse sale quantities and create restock movements.
+- `sales_refunds` and `sales_credit_notes` are separate from original receipts.
+- `expenses` belong to categories and optional payees/accounts and create posted journal entries after approval.
+- `journal_entries` have many `journal_lines`; every posted journal must have balanced debit and credit totals.
+- `chart_of_accounts` is linked to `financial_accounts` through `financial_accounts.gl_account_id`.
+- Operational payment, refund, expense, transfer and return records link to their journal through `journal_id`.
+- `bank_reconciliations` contain journal lines to reconcile bank activity.
+
+## Integrity rules
+
+1. Use database transactions for every operational finalization, reversal and posting operation.
+2. Validate stock availability before final sales, then insert or update stock balances and stock movements together.
+3. Finalized purchases increase inventory; finalized sales decrease inventory; approved restocks reverse returns.
+4. Transfers debit the destination inventory and credit the source inventory where applicable, and never create revenue or expense entries.
+5. Customer receipts debit cash/bank and credit accounts receivable. Credit sales debit receivable and credit revenue/inventory-adjustment accounts.
+6. Supplier payments debit accounts payable and credit cash/bank. Credit purchases debit inventory/expense and credit payable.
+7. Expenses debit expense accounts and credit the financial account or payable account.
+8. Capital investments debit cash/bank and credit owner capital; owner drawings debit drawings and credit cash/bank.
+9. Internal financial transfers debit destination and credit source. They are excluded from revenue and expense totals.
+10. Posted journals are immutable. Corrections are reversal journals linked through `reversal_of_journal_id`; direct deletion of posted records is prohibited.
+11. Reports must sum posted `journal_lines`; independently maintained balances are only caches or operational controls.
+
+## ER diagram
+
+```mermaid
+erDiagram
+  branches ||--o{ warehouses : contains
+  branches ||--o{ sales : owns
+  branches ||--o{ purchase_invoices : owns
+
+  users ||--o{ user_roles : assigned
+  roles ||--o{ user_roles : has
+  roles ||--o{ role_permissions : has
+  permissions ||--o{ role_permissions : grants
+
+  contacts ||--o| customer_profiles : customer
+  contacts ||--o| supplier_profiles : supplier
+  contacts ||--o{ contact_addresses : has
+
+  inventory_categories ||--o{ products : contains
+  brands ||--o{ products : brands
+  units ||--o{ products : measures
+  products ||--o{ product_variants : variants
+  warehouses ||--o{ stock_balances : stores
+  products ||--o{ stock_balances : stocked
+  warehouses ||--o{ stock_movements : tracks
+  products ||--o{ stock_movements : moves
+
+  purchase_orders ||--o{ purchase_order_items : contains
+  purchase_orders o|--o{ purchase_invoices : sourced_from
+  purchase_invoices ||--o{ purchase_items : contains
+  purchase_invoices ||--o{ purchase_payments : paid_by
+  purchase_invoices ||--o{ purchase_returns : returned_by
+  supplier_profiles ||--o{ purchase_invoices : receives
+
+  sales ||--o{ sale_items : contains
+  sales ||--o{ sale_payments : paid_by
+  sales ||--o{ sales_returns : returned_by
+  sales_returns ||--o{ sales_return_items : contains
+  sales_returns o|--o{ sales_refunds : refunded
+  customer_profiles ||--o{ sales : purchases
+
+  account_groups ||--o{ chart_of_accounts : groups
+  chart_of_accounts ||--o{ journal_lines : posts
+  chart_of_accounts ||--o{ financial_accounts : mapped_as
+  journal_entries ||--o{ journal_lines : contains
+  financial_accounts ||--o{ daybook_entries : records
+  journal_entries o|--|| sales : source
+  journal_entries o|--|| purchase_invoices : source
+
+  expense_categories ||--o{ expenses : categorizes
+  expenses ||--o{ expense_attachments : has
+  expenses ||--o{ expense_payments : paid_by
+  financial_accounts ||--o{ expense_payments : paid_from
+```
+
+## Validation and indexes
+
+- Unique invoice, PO, purchase, return, debit/credit note, tax code and stock keys prevent duplicate transaction identities.
+- Customer, supplier, sales date/status, warehouse/date, product movement/date, journal date/status and contact indexes support operational queries.
+- Balance fields use DECIMAL(15,2); stock quantity uses DECIMAL(15,3).
+- Every monetary and stock mutation belongs in an atomic transaction with matching journal and movement records.
+
+## Example workflow queries
+
+**Post-sale stock and receivable update:**
+
+```sql
+START TRANSACTION;
+UPDATE stock_balances sb
+JOIN sale_items si ON si.product_id = sb.product_id
+SET sb.quantity_on_hand = sb.quantity_on_hand - si.quantity
+WHERE si.sale_id = :sale_id AND sb.warehouse_id = :warehouse_id;
+
+INSERT INTO stock_movements
+(warehouse_id, product_id, movement_type, quantity, unit_cost, reference_type, reference_id, movement_date)
+SELECT :warehouse_id, si.product_id, 'OUT', si.quantity, si.cost_price_snapshot,
+       'SALE', si.sale_id, NOW()
+FROM sale_items si WHERE si.sale_id = :sale_id;
+COMMIT;
+```
+
+**Trial balance:**
+
+```sql
+SELECT coa.account_code, coa.account_name,
+       SUM(jl.debit) AS debit,
+       SUM(jl.credit) AS credit,
+       SUM(jl.debit - jl.credit) AS net_debit_balance
+FROM chart_of_accounts coa
+JOIN journal_lines jl ON jl.account_id = coa.account_id
+JOIN journal_entries je ON je.journal_id = jl.journal_id
+WHERE je.posting_status = 'POSTED'
+  AND je.journal_date BETWEEN :start_date AND :end_date
+GROUP BY coa.account_id, coa.account_code, coa.account_name
+ORDER BY coa.account_code;
+```
+
+**Accounts receivable:**
+
+```sql
+SELECT c.contact_id, c.contact_name,
+       SUM(jl.debit - jl.credit) AS outstanding_balance
+FROM contacts c
+JOIN journal_lines jl ON jl.contact_id = c.contact_id
+JOIN journal_entries je ON je.journal_id = jl.journal_id
+WHERE je.posting_status = 'POSTED'
+GROUP BY c.contact_id, c.contact_name
+HAVING outstanding_balance > 0;
+```
+
+**Balanced journal check:**
+
+```sql
+SELECT je.journal_id, je.journal_number,
+       SUM(jl.debit) AS total_debit,
+       SUM(jl.credit) AS total_credit
+FROM journal_entries je
+JOIN journal_lines jl ON jl.journal_id = je.journal_id
+WHERE je.posting_status = 'POSTED'
+GROUP BY je.journal_id, je.journal_number
+HAVING ABS(SUM(jl.debit) - SUM(jl.credit)) > 0.001;
+```
+
+## Migration and backup strategy
+
+1. Back up the database immediately before migrations and retain a pre-migration restore point.
+2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, then `0003_schema_orm_parity`.
+3. `0002_complete_sims_schema.sql` is idempotent for databases where the schema was previously applied manually. `0003_schema_orm_parity.sql` normalizes MySQL's `TINYINT(1)` display width to Drizzle's `TINYINT` representation without changing values or defaults.
+4. `0003_sims_seed_data.sql` is a separate, unregistered development/test seed file; do not treat it as a migration or apply it automatically in production.
+5. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
+6. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
+7. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.

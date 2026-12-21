@@ -1,0 +1,40 @@
+{
+  "routes": [
+    {
+      "path": "/",
+      "title": "SIMS Business Overview"
+    },
+    {
+      "path": "/inventory",
+      "title": "Inventory"
+    },
+    {
+      "path": "/sales",
+      "title": "Sales & POS"
+    },
+    {
+      "path": "/purchases",
+      "title": "Purchases"
+    },
+    {
+      "path": "/contacts",
+      "title": "Customers & Suppliers"
+    },
+    {
+      "path": "/day-book",
+      "title": "Day Book"
+    },
+    {
+      "path": "/expenses",
+      "title": "Expenses"
+    },
+    {
+      "path": "/accounting",
+      "title": "Accounting"
+    },
+    {
+      "path": "/administration",
+      "title": "Administration"
+    }
+  ]
+}

@@ -15,3 +15,4 @@ Platform configuration is readable and editable through `webdev.config`. Default
 
 For the Docker Compose deployment, see [DOCKER.md](DOCKER.md). It runs the
 frontend, existing API server, and MySQL in separate containers.
+# Sales-Inventory-Management-Sysytem-SIMS-

@@ -29,6 +29,13 @@
       "when": 1797844855998,
       "tag": "0003_schema_orm_parity",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "5",
+      "when": 1798023701938,
+      "tag": "0004_bootstrap_seed",
+      "breakpoints": true
     }
   ]
 }

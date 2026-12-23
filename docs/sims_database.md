@@ -191,9 +191,12 @@ HAVING ABS(SUM(jl.debit) - SUM(jl.credit)) > 0.001;
 ## Migration and backup strategy
 
 1. Back up the database immediately before migrations and retain a pre-migration restore point.
-2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, then `0003_schema_orm_parity`.
+2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, then `0004_bootstrap_seed`.
 3. `0002_complete_sims_schema.sql` is idempotent for databases where the schema was previously applied manually. `0003_schema_orm_parity.sql` normalizes MySQL's `TINYINT(1)` display width to Drizzle's `TINYINT` representation without changing values or defaults.
-4. `0003_sims_seed_data.sql` is a separate, unregistered development/test seed file; do not treat it as a migration or apply it automatically in production.
-5. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
-6. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
-7. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.
+4. `0004_bootstrap_seed.sql` installs repeatable baseline roles, permissions, payment methods, units, categories, account groups, default branch, warehouse, chart of accounts, and cash account. It intentionally does not seed tax rates; configure tax rules for the business and applicable period.
+5. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
+6. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
+7. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
+8. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.
+
+The fresh-install/repeatability integration test is `scripts/test-mysql-bootstrap.mjs`. Run it against a disposable, empty MySQL 8.4 database whose name begins with `sims_test_` by setting `SIMS_TEST_DATABASE_URL`; it refuses other database names and checks that the database starts empty.

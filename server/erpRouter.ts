@@ -4,6 +4,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
   branches,
+  auditLogs,
   chartOfAccounts,
   contacts,
   customerProfiles,
@@ -11,16 +12,26 @@ import {
   expenseCategories,
   expenses,
   financialAccounts,
+  fiscalYears,
+  goodsReceiptItems,
+  goodsReceipts,
   inventoryCategories,
   journalEntries,
   journalLines,
+  openingStock,
   products,
+  productVariants,
   purchaseInvoices,
   purchaseItems,
   roles,
   sales,
   saleItems,
   stockBalances,
+  stockAdjustmentItems,
+  stockAdjustments,
+  stockMovements,
+  stockTransferItems,
+  stockTransfers,
   supplierProfiles,
   units,
   warehouses,
@@ -64,6 +75,104 @@ const expenseInput = z.object({
   totalAmount: z.number().finite().positive().max(999999999),
   payeeContactId: z.number().int().positive().optional(),
 });
+
+const stockAdjustmentInput = z.object({
+  warehouseId: z.number().int().positive(),
+  reason: z.string().trim().min(1).max(255),
+  lines: z.array(z.object({
+    productId: z.number().int().positive(),
+    variantId: z.number().int().positive().optional(),
+    actualQuantity: z.string().regex(/^\d{1,12}(?:\.\d{1,3})?$/, "Enter a non-negative quantity with up to 3 decimal places."),
+  })).min(1).max(100),
+}).superRefine((input, ctx) => {
+  const keys = new Set<string>();
+  input.lines.forEach((line, index) => {
+    const key = `${line.productId}:${line.variantId ?? "base"}`;
+    if (keys.has(key)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["lines", index],
+        message: "Each product or variant can appear only once in an adjustment.",
+      });
+    }
+    keys.add(key);
+  });
+});
+
+const positiveStockQuantity = z.string().regex(/^(?=.*[1-9])\d{1,12}(?:\.\d{1,3})?$/, "Enter a positive quantity with up to 3 decimal places.");
+
+const stockOpeningInput = z.object({
+  fiscalYearId: z.number().int().positive(),
+  warehouseId: z.number().int().positive(),
+  openingDate: z.string().date(),
+  lines: z.array(z.object({
+    productId: z.number().int().positive(),
+    variantId: z.number().int().positive().optional(),
+    quantity: positiveStockQuantity,
+    unitCost: z.string().regex(/^\d{1,12}(?:\.\d{1,2})?$/, "Enter a non-negative unit cost with up to 2 decimal places."),
+  })).min(1).max(100),
+}).superRefine((input, ctx) => {
+  const keys = new Set<string>();
+  input.lines.forEach((line, index) => {
+    const key = `${line.productId}:${line.variantId ?? "base"}`;
+    if (keys.has(key)) {
+      ctx.addIssue({ code: "custom", path: ["lines", index], message: "Each product or variant can appear only once." });
+    }
+    keys.add(key);
+  });
+});
+
+const stockTransferInput = z.object({
+  sourceWarehouseId: z.number().int().positive(),
+  destinationWarehouseId: z.number().int().positive(),
+  notes: z.string().trim().max(1000).optional(),
+  lines: z.array(z.object({
+    productId: z.number().int().positive(),
+    variantId: z.number().int().positive().optional(),
+    quantity: positiveStockQuantity,
+  })).min(1).max(100),
+}).superRefine((input, ctx) => {
+  if (input.sourceWarehouseId === input.destinationWarehouseId) {
+    ctx.addIssue({ code: "custom", path: ["destinationWarehouseId"], message: "Choose two different warehouses." });
+  }
+  const keys = new Set<string>();
+  input.lines.forEach((line, index) => {
+    const key = `${line.productId}:${line.variantId ?? "base"}`;
+    if (keys.has(key)) {
+      ctx.addIssue({ code: "custom", path: ["lines", index], message: "Each product or variant can appear only once." });
+    }
+    keys.add(key);
+  });
+});
+
+const purchaseReceiptInput = z.object({
+  purchaseId: z.number().int().positive(),
+  lines: z.array(z.object({
+    purchaseItemId: z.number().int().positive(),
+    quantity: positiveStockQuantity,
+  })).min(1).max(100),
+}).superRefine((input, ctx) => {
+  const seen = new Set<number>();
+  input.lines.forEach((line, index) => {
+    if (seen.has(line.purchaseItemId)) {
+      ctx.addIssue({ code: "custom", path: ["lines", index], message: "Each purchase line can appear only once per receipt." });
+    }
+    seen.add(line.purchaseItemId);
+  });
+});
+
+function quantityToMilli(value: string) {
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole) * 1000n + BigInt(fraction.padEnd(3, "0"));
+}
+
+function milliToQuantity(value: bigint) {
+  const negative = value < 0n;
+  const absolute = negative ? -value : value;
+  const whole = absolute / 1000n;
+  const fraction = String(absolute % 1000n).padStart(3, "0");
+  return `${negative ? "-" : ""}${whole}.${fraction}`;
+}
 
 async function requiredDb() {
   const db = await getDb();
@@ -209,6 +318,643 @@ export const erpRouter = router({
         });
         const [created] = await tx.select().from(products).where(eq(products.productId, productId)).limit(1);
         return created;
+      });
+    }),
+    postAdjustment: erpProcedure("inventory", "adjust").input(stockAdjustmentInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const [warehouse] = await db.select({
+        warehouseId: warehouses.warehouseId,
+      }).from(warehouses).where(and(
+        eq(warehouses.warehouseId, input.warehouseId),
+        eq(warehouses.branchId, branch.branchId),
+        eq(warehouses.status, 1),
+        isNull(warehouses.deletedAt),
+      )).limit(1);
+      if (!warehouse) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Selected warehouse is not available in the active branch." });
+      }
+
+      const now = new Date();
+      const adjustmentDate = now.toISOString().slice(0, 19).replace("T", " ");
+      const adjustmentNumber = reference("ADJ");
+      return db.transaction(async tx => {
+        const productIds = [...new Set(input.lines.map(line => line.productId))].sort((a, b) => a - b);
+        const productRows = await tx.select().from(products)
+          .where(and(
+            inArray(products.productId, productIds),
+            eq(products.status, 1),
+            isNull(products.deletedAt),
+          ))
+          .orderBy(asc(products.productId))
+          .for("update");
+        const productById = new Map(productRows.map(product => [product.productId, product]));
+        if (productById.size !== productIds.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected products are unavailable." });
+        }
+
+        const variantIds = [...new Set(input.lines.flatMap(line => line.variantId ? [line.variantId] : []))];
+        const variantRows = variantIds.length
+          ? await tx.select().from(productVariants)
+            .where(and(
+              inArray(productVariants.variantId, variantIds),
+              eq(productVariants.status, 1),
+              isNull(productVariants.deletedAt),
+            ))
+            .orderBy(asc(productVariants.variantId))
+            .for("update")
+          : [];
+        const variantById = new Map(variantRows.map(variant => [variant.variantId, variant]));
+        if (variantById.size !== variantIds.length || input.lines.some(line =>
+          line.variantId && variantById.get(line.variantId)?.productId !== line.productId
+        )) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected product variants are unavailable." });
+        }
+
+        const [adjustmentResult] = await tx.insert(stockAdjustments).values({
+          branchId: branch.branchId,
+          adjustmentNumber,
+          warehouseId: warehouse.warehouseId,
+          adjustmentDate,
+          adjustmentReason: input.reason,
+          status: "POSTED",
+          createdBy: ctx.user.id,
+        });
+        const adjustmentId = Number((adjustmentResult as { insertId?: number }).insertId);
+        const oldValues: Array<{ productId: number; variantId: number | null; quantity: string }> = [];
+        const newValues: Array<{ productId: number; variantId: number | null; quantity: string; difference: string }> = [];
+
+        for (const line of input.lines) {
+          const product = productById.get(line.productId)!;
+          const variant = line.variantId ? variantById.get(line.variantId)! : undefined;
+          const actualQuantity = milliToQuantity(quantityToMilli(line.actualQuantity));
+          const variantCondition = line.variantId
+            ? eq(stockBalances.variantId, line.variantId)
+            : isNull(stockBalances.variantId);
+          let [balance] = await tx.select().from(stockBalances)
+            .where(and(
+              eq(stockBalances.warehouseId, warehouse.warehouseId),
+              eq(stockBalances.productId, line.productId),
+              variantCondition,
+            ))
+            .limit(1)
+            .for("update");
+
+          if (!balance) {
+            const [balanceResult] = await tx.insert(stockBalances).values({
+              branchId: branch.branchId,
+              warehouseId: warehouse.warehouseId,
+              productId: line.productId,
+              variantId: line.variantId ?? null,
+              quantityOnHand: "0.000",
+            });
+            const stockId = Number((balanceResult as { insertId?: number }).insertId);
+            [balance] = await tx.select().from(stockBalances)
+              .where(eq(stockBalances.stockId, stockId))
+              .limit(1)
+              .for("update");
+          }
+
+          const systemQuantity = milliToQuantity(quantityToMilli(String(balance.quantityOnHand)));
+          const difference = quantityToMilli(actualQuantity) - quantityToMilli(systemQuantity);
+          const formattedDifference = milliToQuantity(difference);
+          const unitCost = String(variant?.purchasePrice ?? product.purchasePrice);
+
+          await tx.insert(stockAdjustmentItems).values({
+            adjustmentId,
+            productId: line.productId,
+            variantId: line.variantId ?? null,
+            systemQuantity,
+            actualQuantity,
+            differenceQuantity: formattedDifference,
+            unitCost,
+          });
+          await tx.update(stockBalances)
+            .set({ quantityOnHand: actualQuantity })
+            .where(eq(stockBalances.stockId, balance.stockId));
+
+          if (difference !== 0n) {
+            await tx.insert(stockMovements).values({
+              branchId: branch.branchId,
+              warehouseId: warehouse.warehouseId,
+              productId: line.productId,
+              variantId: line.variantId ?? null,
+              movementType: difference > 0n ? "IN" : "OUT",
+              quantity: milliToQuantity(difference > 0n ? difference : -difference),
+              unitCost,
+              referenceType: "STOCK_ADJUSTMENT",
+              referenceId: adjustmentId,
+              movementDate: adjustmentDate,
+              createdBy: ctx.user.id,
+              notes: input.reason,
+            });
+          }
+
+          oldValues.push({ productId: line.productId, variantId: line.variantId ?? null, quantity: systemQuantity });
+          newValues.push({
+            productId: line.productId,
+            variantId: line.variantId ?? null,
+            quantity: actualQuantity,
+            difference: formattedDifference,
+          });
+        }
+
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "POSTED",
+          moduleName: "inventory",
+          recordType: "stock_adjustment",
+          recordId: String(adjustmentId),
+          oldValues: { lines: oldValues },
+          newValues: {
+            adjustmentNumber,
+            warehouseId: warehouse.warehouseId,
+            reason: input.reason,
+            lines: newValues,
+          },
+        });
+
+        return {
+          adjustmentId,
+          adjustmentNumber,
+          status: "POSTED" as const,
+        };
+      });
+    }),
+    postOpeningStock: erpProcedure("inventory", "adjust").input(stockOpeningInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const timestamp = `${input.openingDate} 00:00:00`;
+
+      return db.transaction(async tx => {
+        const [year] = await tx.select().from(fiscalYears)
+          .where(and(
+            eq(fiscalYears.fiscalYearId, input.fiscalYearId),
+            eq(fiscalYears.branchId, branch.branchId),
+            eq(fiscalYears.status, "OPEN"),
+          ))
+          .limit(1)
+          .for("update");
+        if (!year || input.openingDate < year.startDate || input.openingDate > year.endDate) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an open fiscal year and a date within that year." });
+        }
+
+        const [warehouse] = await tx.select({ warehouseId: warehouses.warehouseId }).from(warehouses)
+          .where(and(
+            eq(warehouses.warehouseId, input.warehouseId),
+            eq(warehouses.branchId, branch.branchId),
+            eq(warehouses.status, 1),
+            isNull(warehouses.deletedAt),
+          ))
+          .limit(1)
+          .for("update");
+        if (!warehouse) throw new TRPCError({ code: "BAD_REQUEST", message: "Selected warehouse is unavailable." });
+
+        const productIds = [...new Set(input.lines.map(line => line.productId))].sort((a, b) => a - b);
+        const productRows = await tx.select().from(products)
+          .where(and(inArray(products.productId, productIds), eq(products.status, 1), isNull(products.deletedAt)))
+          .orderBy(asc(products.productId))
+          .for("update");
+        const productById = new Map(productRows.map(product => [product.productId, product]));
+        if (productById.size !== productIds.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected products are unavailable." });
+        }
+
+        const variantIds = [...new Set(input.lines.flatMap(line => line.variantId ? [line.variantId] : []))].sort((a, b) => a - b);
+        const variantRows = variantIds.length
+          ? await tx.select().from(productVariants)
+            .where(and(inArray(productVariants.variantId, variantIds), eq(productVariants.status, 1), isNull(productVariants.deletedAt)))
+            .orderBy(asc(productVariants.variantId))
+            .for("update")
+          : [];
+        const variantById = new Map(variantRows.map(variant => [variant.variantId, variant]));
+        if (variantById.size !== variantIds.length || input.lines.some(line =>
+          line.variantId && variantById.get(line.variantId)?.productId !== line.productId
+        )) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected product variants are unavailable." });
+        }
+
+        let firstOpeningStockId: number | undefined;
+        const auditLines: Array<{ productId: number; variantId: number | null; quantity: string; unitCost: string }> = [];
+
+        for (const line of input.lines) {
+          const variantCondition = line.variantId ? eq(openingStock.variantId, line.variantId) : isNull(openingStock.variantId);
+          const [existingOpening] = await tx.select({ openingStockId: openingStock.openingStockId })
+            .from(openingStock)
+            .where(and(
+              eq(openingStock.fiscalYearId, year.fiscalYearId),
+              eq(openingStock.warehouseId, warehouse.warehouseId),
+              eq(openingStock.productId, line.productId),
+              variantCondition,
+            ))
+            .limit(1)
+            .for("update");
+          if (existingOpening) {
+            throw new TRPCError({ code: "CONFLICT", message: "Opening stock has already been recorded for one or more selected items in this fiscal year." });
+          }
+
+          const stockVariantCondition = line.variantId
+            ? eq(stockBalances.variantId, line.variantId)
+            : isNull(stockBalances.variantId);
+          let [balance] = await tx.select().from(stockBalances)
+            .where(and(
+              eq(stockBalances.warehouseId, warehouse.warehouseId),
+              eq(stockBalances.productId, line.productId),
+              stockVariantCondition,
+            ))
+            .limit(1)
+            .for("update");
+          if (balance && quantityToMilli(String(balance.quantityOnHand)) !== 0n) {
+            throw new TRPCError({ code: "CONFLICT", message: "Opening stock can only initialize an item with zero on-hand quantity." });
+          }
+
+          const unitCost = line.unitCost;
+          const quantity = milliToQuantity(quantityToMilli(line.quantity));
+          const [openingResult] = await tx.insert(openingStock).values({
+            fiscalYearId: year.fiscalYearId,
+            warehouseId: warehouse.warehouseId,
+            productId: line.productId,
+            variantId: line.variantId ?? null,
+            quantity,
+            unitCost,
+            openingDate: input.openingDate,
+            createdBy: ctx.user.id,
+          });
+          const openingStockId = Number((openingResult as { insertId?: number }).insertId);
+          firstOpeningStockId ??= openingStockId;
+          if (balance) {
+            await tx.update(stockBalances).set({ quantityOnHand: quantity }).where(eq(stockBalances.stockId, balance.stockId));
+          } else {
+            await tx.insert(stockBalances).values({
+              branchId: branch.branchId,
+              warehouseId: warehouse.warehouseId,
+              productId: line.productId,
+              variantId: line.variantId ?? null,
+              quantityOnHand: quantity,
+            });
+          }
+          await tx.insert(stockMovements).values({
+            branchId: branch.branchId,
+            warehouseId: warehouse.warehouseId,
+            productId: line.productId,
+            variantId: line.variantId ?? null,
+            movementType: "IN",
+            quantity,
+            unitCost,
+            referenceType: "OPENING_STOCK",
+            referenceId: openingStockId,
+            movementDate: timestamp,
+            createdBy: ctx.user.id,
+            notes: "Opening stock",
+          });
+          auditLines.push({ productId: line.productId, variantId: line.variantId ?? null, quantity, unitCost });
+        }
+
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "POSTED",
+          moduleName: "inventory",
+          recordType: "opening_stock",
+          recordId: String(firstOpeningStockId),
+          newValues: { fiscalYearId: year.fiscalYearId, warehouseId: warehouse.warehouseId, lines: auditLines },
+        });
+        return { openingStockId: firstOpeningStockId!, status: "POSTED" as const };
+      });
+    }),
+    completeTransfer: erpProcedure("inventory", "adjust").input(stockTransferInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const transferNumber = reference("TRF");
+      const transferDate = new Date().toISOString().slice(0, 19).replace("T", " ");
+
+      return db.transaction(async tx => {
+        const warehouseIds = [input.sourceWarehouseId, input.destinationWarehouseId].sort((a, b) => a - b);
+        const warehouseRows = await tx.select().from(warehouses)
+          .where(and(
+            inArray(warehouses.warehouseId, warehouseIds),
+            eq(warehouses.branchId, branch.branchId),
+            eq(warehouses.status, 1),
+            isNull(warehouses.deletedAt),
+          ))
+          .orderBy(asc(warehouses.warehouseId))
+          .for("update");
+        if (warehouseRows.length !== 2) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Both warehouses must be active in the current branch." });
+        }
+
+        const productIds = [...new Set(input.lines.map(line => line.productId))].sort((a, b) => a - b);
+        const productRows = await tx.select().from(products)
+          .where(and(inArray(products.productId, productIds), eq(products.status, 1), isNull(products.deletedAt)))
+          .orderBy(asc(products.productId))
+          .for("update");
+        const productById = new Map(productRows.map(product => [product.productId, product]));
+        if (productById.size !== productIds.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected products are unavailable." });
+        }
+        const variantIds = [...new Set(input.lines.flatMap(line => line.variantId ? [line.variantId] : []))].sort((a, b) => a - b);
+        const variantRows = variantIds.length
+          ? await tx.select().from(productVariants)
+            .where(and(inArray(productVariants.variantId, variantIds), eq(productVariants.status, 1), isNull(productVariants.deletedAt)))
+            .orderBy(asc(productVariants.variantId))
+            .for("update")
+          : [];
+        const variantById = new Map(variantRows.map(variant => [variant.variantId, variant]));
+        if (variantById.size !== variantIds.length || input.lines.some(line =>
+          line.variantId && variantById.get(line.variantId)?.productId !== line.productId
+        )) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected product variants are unavailable." });
+        }
+
+        const [transferResult] = await tx.insert(stockTransfers).values({
+          branchId: branch.branchId,
+          transferNumber,
+          sourceWarehouseId: input.sourceWarehouseId,
+          destinationWarehouseId: input.destinationWarehouseId,
+          transferDate,
+          status: "COMPLETED",
+          createdBy: ctx.user.id,
+          notes: input.notes || null,
+        });
+        const transferId = Number((transferResult as { insertId?: number }).insertId);
+        const auditLines: Array<{ productId: number; variantId: number | null; quantity: string }> = [];
+
+        for (const line of input.lines) {
+          const sourceVariantCondition = line.variantId
+            ? eq(stockBalances.variantId, line.variantId)
+            : isNull(stockBalances.variantId);
+          let [sourceBalance] = await tx.select().from(stockBalances)
+            .where(and(
+              eq(stockBalances.warehouseId, input.sourceWarehouseId),
+              eq(stockBalances.productId, line.productId),
+              sourceVariantCondition,
+            ))
+            .limit(1)
+            .for("update");
+          if (!sourceBalance || quantityToMilli(String(sourceBalance.quantityOnHand)) < quantityToMilli(line.quantity)) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Transfer quantity exceeds available stock." });
+          }
+
+          const destinationVariantCondition = line.variantId
+            ? eq(stockBalances.variantId, line.variantId)
+            : isNull(stockBalances.variantId);
+          let [destinationBalance] = await tx.select().from(stockBalances)
+            .where(and(
+              eq(stockBalances.warehouseId, input.destinationWarehouseId),
+              eq(stockBalances.productId, line.productId),
+              destinationVariantCondition,
+            ))
+            .limit(1)
+            .for("update");
+          if (!destinationBalance) {
+            const [destinationResult] = await tx.insert(stockBalances).values({
+              branchId: branch.branchId,
+              warehouseId: input.destinationWarehouseId,
+              productId: line.productId,
+              variantId: line.variantId ?? null,
+              quantityOnHand: "0.000",
+            });
+            const stockId = Number((destinationResult as { insertId?: number }).insertId);
+            [destinationBalance] = await tx.select().from(stockBalances)
+              .where(eq(stockBalances.stockId, stockId))
+              .limit(1)
+              .for("update");
+          }
+
+          const quantity = milliToQuantity(quantityToMilli(line.quantity));
+          const sourceQuantity = quantityToMilli(String(sourceBalance.quantityOnHand)) - quantityToMilli(quantity);
+          const destinationQuantity = quantityToMilli(String(destinationBalance.quantityOnHand)) + quantityToMilli(quantity);
+          const product = productById.get(line.productId)!;
+          const variant = line.variantId ? variantById.get(line.variantId)! : undefined;
+          const unitCost = String(variant?.purchasePrice ?? product.purchasePrice);
+          await tx.insert(stockTransferItems).values({
+            transferId,
+            productId: line.productId,
+            variantId: line.variantId ?? null,
+            quantity,
+          });
+          await tx.update(stockBalances).set({ quantityOnHand: milliToQuantity(sourceQuantity) })
+            .where(eq(stockBalances.stockId, sourceBalance.stockId));
+          await tx.update(stockBalances).set({ quantityOnHand: milliToQuantity(destinationQuantity) })
+            .where(eq(stockBalances.stockId, destinationBalance.stockId));
+          for (const movement of [
+            { warehouseId: input.sourceWarehouseId, movementType: "OUT" as const },
+            { warehouseId: input.destinationWarehouseId, movementType: "IN" as const },
+          ]) {
+            await tx.insert(stockMovements).values({
+              branchId: branch.branchId,
+              warehouseId: movement.warehouseId,
+              productId: line.productId,
+              variantId: line.variantId ?? null,
+              movementType: movement.movementType,
+              quantity,
+              unitCost,
+              referenceType: "STOCK_TRANSFER",
+              referenceId: transferId,
+              movementDate: transferDate,
+              createdBy: ctx.user.id,
+              notes: input.notes || null,
+            });
+          }
+          auditLines.push({ productId: line.productId, variantId: line.variantId ?? null, quantity });
+        }
+
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "COMPLETED",
+          moduleName: "inventory",
+          recordType: "stock_transfer",
+          recordId: String(transferId),
+          newValues: {
+            transferNumber,
+            sourceWarehouseId: input.sourceWarehouseId,
+            destinationWarehouseId: input.destinationWarehouseId,
+            lines: auditLines,
+          },
+        });
+        return { transferId, transferNumber, status: "COMPLETED" as const };
+      });
+    }),
+    receivePurchase: erpProcedure("inventory", "adjust").input(purchaseReceiptInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const receiptNumber = reference("GR");
+      const receiptDate = new Date().toISOString().slice(0, 19).replace("T", " ");
+
+      return db.transaction(async tx => {
+        const [purchase] = await tx.select().from(purchaseInvoices)
+          .where(and(
+            eq(purchaseInvoices.purchaseId, input.purchaseId),
+            eq(purchaseInvoices.branchId, branch.branchId),
+            eq(purchaseInvoices.purchaseStatus, "DRAFT"),
+            isNull(purchaseInvoices.deletedAt),
+          ))
+          .limit(1)
+          .for("update");
+        if (!purchase) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Only an active draft purchase in this branch can receive stock." });
+        }
+        const [warehouse] = await tx.select({ warehouseId: warehouses.warehouseId }).from(warehouses)
+          .where(and(
+            eq(warehouses.warehouseId, purchase.warehouseId),
+            eq(warehouses.branchId, branch.branchId),
+            eq(warehouses.status, 1),
+            isNull(warehouses.deletedAt),
+          ))
+          .limit(1)
+          .for("update");
+        if (!warehouse) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "The purchase warehouse is not available in the active branch." });
+        }
+
+        const purchaseItemIds = [...new Set(input.lines.map(line => line.purchaseItemId))].sort((a, b) => a - b);
+        const purchaseLineRows = await tx.select().from(purchaseItems)
+          .where(and(
+            eq(purchaseItems.purchaseId, purchase.purchaseId),
+            inArray(purchaseItems.purchaseItemId, purchaseItemIds),
+          ))
+          .orderBy(asc(purchaseItems.purchaseItemId))
+          .for("update");
+        const purchaseLineById = new Map(purchaseLineRows.map(item => [item.purchaseItemId, item]));
+        if (purchaseLineById.size !== purchaseItemIds.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected purchase lines are unavailable." });
+        }
+
+        const productIds = [...new Set(purchaseLineRows.map(item => item.productId))].sort((a, b) => a - b);
+        const productRows = await tx.select().from(products)
+          .where(and(inArray(products.productId, productIds), eq(products.status, 1), isNull(products.deletedAt)))
+          .orderBy(asc(products.productId))
+          .for("update");
+        const productById = new Map(productRows.map(product => [product.productId, product]));
+        if (productById.size !== productIds.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more products on the purchase are unavailable." });
+        }
+        const variantIds = [...new Set(purchaseLineRows.flatMap(item => item.variantId ? [item.variantId] : []))].sort((a, b) => a - b);
+        const variantRows = variantIds.length
+          ? await tx.select().from(productVariants)
+            .where(and(inArray(productVariants.variantId, variantIds), eq(productVariants.status, 1), isNull(productVariants.deletedAt)))
+            .orderBy(asc(productVariants.variantId))
+            .for("update")
+          : [];
+        const variantById = new Map(variantRows.map(variant => [variant.variantId, variant]));
+        if (variantById.size !== variantIds.length || purchaseLineRows.some(item =>
+          item.variantId && variantById.get(item.variantId)?.productId !== item.productId
+        )) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more variants on the purchase are unavailable." });
+        }
+
+        const receivedRows = await tx.select({
+          purchaseItemId: goodsReceiptItems.purchaseItemId,
+          quantityReceived: goodsReceiptItems.quantityReceived,
+        }).from(goodsReceiptItems)
+          .innerJoin(goodsReceipts, eq(goodsReceipts.receiptId, goodsReceiptItems.receiptId))
+          .where(and(
+            inArray(goodsReceiptItems.purchaseItemId, purchaseItemIds),
+            eq(goodsReceipts.status, "RECEIVED"),
+          ));
+        const receivedByItem = new Map<number, bigint>();
+        for (const row of receivedRows) {
+          receivedByItem.set(
+            row.purchaseItemId,
+            (receivedByItem.get(row.purchaseItemId) ?? 0n) + quantityToMilli(String(row.quantityReceived)),
+          );
+        }
+        for (const line of input.lines) {
+          const purchaseLine = purchaseLineById.get(line.purchaseItemId)!;
+          const alreadyReceived = receivedByItem.get(line.purchaseItemId) ?? 0n;
+          if (alreadyReceived + quantityToMilli(line.quantity) > quantityToMilli(String(purchaseLine.quantity))) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Receipt quantity exceeds the unreceived quantity on the purchase." });
+          }
+        }
+
+        const [receiptResult] = await tx.insert(goodsReceipts).values({
+          purchaseId: purchase.purchaseId,
+          purchaseOrderId: purchase.purchaseOrderId,
+          warehouseId: purchase.warehouseId,
+          receiptNumber,
+          receiptDate,
+          receivedBy: ctx.user.id,
+          status: "RECEIVED",
+        });
+        const receiptId = Number((receiptResult as { insertId?: number }).insertId);
+        const auditLines: Array<{ purchaseItemId: number; productId: number; variantId: number | null; quantity: string }> = [];
+
+        for (const line of input.lines) {
+          const purchaseLine = purchaseLineById.get(line.purchaseItemId)!;
+          const product = productById.get(purchaseLine.productId)!;
+          const variant = purchaseLine.variantId ? variantById.get(purchaseLine.variantId)! : undefined;
+          const quantity = milliToQuantity(quantityToMilli(line.quantity));
+          const variantCondition = purchaseLine.variantId
+            ? eq(stockBalances.variantId, purchaseLine.variantId)
+            : isNull(stockBalances.variantId);
+          let [balance] = await tx.select().from(stockBalances)
+            .where(and(
+              eq(stockBalances.warehouseId, purchase.warehouseId),
+              eq(stockBalances.productId, purchaseLine.productId),
+              variantCondition,
+            ))
+            .limit(1)
+            .for("update");
+          if (!balance) {
+            const [balanceResult] = await tx.insert(stockBalances).values({
+              branchId: branch.branchId,
+              warehouseId: purchase.warehouseId,
+              productId: purchaseLine.productId,
+              variantId: purchaseLine.variantId,
+              quantityOnHand: "0.000",
+            });
+            const stockId = Number((balanceResult as { insertId?: number }).insertId);
+            [balance] = await tx.select().from(stockBalances)
+              .where(eq(stockBalances.stockId, stockId))
+              .limit(1)
+              .for("update");
+          }
+          const balanceQuantity = quantityToMilli(String(balance.quantityOnHand)) + quantityToMilli(quantity);
+          const unitCost = String(purchaseLine.unitCost);
+          await tx.insert(goodsReceiptItems).values({
+            receiptId,
+            purchaseItemId: purchaseLine.purchaseItemId,
+            productId: purchaseLine.productId,
+            variantId: purchaseLine.variantId,
+            quantityReceived: quantity,
+            unitCost,
+          });
+          await tx.update(stockBalances).set({ quantityOnHand: milliToQuantity(balanceQuantity) })
+            .where(eq(stockBalances.stockId, balance.stockId));
+          await tx.insert(stockMovements).values({
+            branchId: branch.branchId,
+            warehouseId: purchase.warehouseId,
+            productId: purchaseLine.productId,
+            variantId: purchaseLine.variantId,
+            movementType: "IN",
+            quantity,
+            unitCost,
+            referenceType: "GOODS_RECEIPT",
+            referenceId: receiptId,
+            movementDate: receiptDate,
+            createdBy: ctx.user.id,
+            notes: `Purchase ${purchase.purchaseInvoiceNumber}`,
+          });
+          auditLines.push({
+            purchaseItemId: purchaseLine.purchaseItemId,
+            productId: purchaseLine.productId,
+            variantId: purchaseLine.variantId,
+            quantity,
+          });
+        }
+
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "RECEIVED",
+          moduleName: "inventory",
+          recordType: "goods_receipt",
+          recordId: String(receiptId),
+          newValues: { purchaseId: purchase.purchaseId, receiptNumber, warehouseId: purchase.warehouseId, lines: auditLines },
+        });
+        return { receiptId, receiptNumber, status: "RECEIVED" as const };
       });
     }),
   }),

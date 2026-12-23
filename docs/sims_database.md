@@ -16,13 +16,15 @@ Unexpected tRPC procedure failures return a generic user-facing message; interna
 
 The authenticated `erp` tRPC router backs the module screens in `Home.tsx`:
 
-- Dashboard summary; inventory options, product list and product creation.
+- Dashboard summary; inventory options, product list and product creation. The router also exposes stock adjustment, opening stock, warehouse transfer, and partial goods receipt procedures; those stock-operation forms are not yet wired into the frontend.
 - Contact list and creation, including customer/supplier profile rows.
 - Sales and purchase lists, options and draft creation.
 - Expense list/options and pending-expense creation.
 - Day Book posted activity and financial accounts; accounting journals and trial balance; administration overview.
 
-These are database-backed reads and limited creation flows, not complete transaction posting. Sales and purchase creation remains draft-only, and expenses remain pending approval; none of these flows changes stock or posts accounting entries. Posting, payment, returns and reversals must be implemented atomically with the stock and double-entry rules above before enabling those workflows.
+These are database-backed reads and limited creation flows, not complete transaction posting. Sales and purchase creation remains draft-only, and expenses remain pending approval. Creating a draft does not post stock; receiving goods against a purchase updates stock without finalizing its financial accounting. Sales finalization, purchase accounting finalization, payments, returns, and reversals must still be implemented atomically with the stock and double-entry rules above before enabling those workflows.
+
+Stock adjustments, opening balances, warehouse transfers, and goods receipts are posted atomically with audit records. Quantities use decimal strings and integer milli-units; stock-affecting operations lock their source documents/products and stock balances, and transfers reject insufficient stock. Opening stock is restricted to zero-on-hand items and can be recorded only once per item/warehouse/fiscal year. Goods receipts support partial quantities and reject totals above the purchase line quantity. The additive `0006_goods_receipt_items.sql` migration tracks receipt quantities per purchase line. The MySQL 8.4 integration suite exercises exact quantities, opening stock, paired transfer movements, partial receipts, over-receipt rejection, authorization-safe error handling, audit capture, and rollback.
 
 ## Module map
 
@@ -195,14 +197,15 @@ HAVING ABS(SUM(jl.debit) - SUM(jl.credit)) > 0.001;
 ## Migration and backup strategy
 
 1. Back up the database immediately before migrations and retain a pre-migration restore point.
-2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, `0004_bootstrap_seed`, then `0005_role_permissions`.
+2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, `0004_bootstrap_seed`, `0005_role_permissions`, then `0006_goods_receipt_items`.
 3. `0002_complete_sims_schema.sql` is idempotent for databases where the schema was previously applied manually. `0003_schema_orm_parity.sql` normalizes MySQL's `TINYINT(1)` display width to Drizzle's `TINYINT` representation without changing values or defaults.
 4. `0004_bootstrap_seed.sql` installs repeatable baseline roles, permissions, payment methods, units, categories, account groups, default branch, warehouse, chart of accounts, and cash account. It intentionally does not seed tax rates; configure tax rules for the business and applicable period.
 5. `0005_role_permissions.sql` adds the required ERP permissions and least-privilege seed role grants. It does not assign users to roles; access is denied until a trusted administrator provisions the assignment.
-6. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
-7. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
-8. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
-9. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.
+6. `0006_goods_receipt_items.sql` adds per-purchase-line quantities for partial goods receipts; it does not rewrite existing tables or migrations.
+7. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
+8. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
+9. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
+10. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.
 
 The fresh-install/repeatability integration test is `scripts/test-mysql-bootstrap.mjs`. Run it against a disposable, empty MySQL 8.4 database whose name begins with `sims_test_` by setting `SIMS_TEST_DATABASE_URL`; it refuses other database names and checks that the database starts empty.
 
@@ -210,4 +213,4 @@ The ERP authorization integration test is `scripts/test-erp-authorization.ts`. I
 
 The safe-error integration test is `scripts/test-erp-safe-errors.ts`. It triggers a database uniqueness violation through an ERP procedure and verifies that the response and server log contain no SQL or user-supplied values.
 
-Run all three isolated integration suites using `scripts/test-mysql-84.sh`. It builds the backend image, creates a temporary private Docker network and MySQL 8.4 container, uses only disposable databases named `sims_test_*`, then removes the test container and network. It does not connect to or alter the application database volume.
+Run all isolated integration suites using `scripts/test-mysql-84.sh`. It builds the backend image, creates a temporary private Docker network and MySQL 8.4 container, uses only disposable databases named `sims_test_*`, then removes the test container and network. It does not connect to or alter the application database volume.

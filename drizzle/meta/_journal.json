@@ -43,6 +43,13 @@
       "when": 1798025529797,
       "tag": "0005_role_permissions",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1798033095110,
+      "tag": "0006_goods_receipt_items",
+      "breakpoints": true
     }
   ]
 }

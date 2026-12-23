@@ -1,5 +1,5 @@
 import { relations } from "drizzle-orm/relations";
-import { accountGroups, branches, accountTransfers, financialAccounts, journalEntries, users, fiscalYears, accountingPeriods, auditLogs, journalLines, bankReconciliationItems, bankReconciliations, cashRegisterSessions, chartOfAccounts, companySettings, contacts, contactAddresses, customerProfiles, databaseBackups, daybookEntries, expenses, expenseAttachments, expenseCategories, expensePayments, purchaseOrders, goodsReceipts, purchaseInvoices, warehouses, inventoryCategories, notifications, products, openingStock, productVariants, sales, posSessionTransactions, posSessions, brands, units, purchaseDebitNotes, purchaseReturns, supplierProfiles, purchaseItems, purchaseOrderItems, purchasePayments, paymentMethods, purchaseRefunds, purchaseReturnItems, recurringExpenses, permissions, rolePermissions, roles, discounts, saleDiscounts, saleItems, salePayments, salesCreditNotes, salesReturns, salesRefunds, salesReturnItems, stockAdjustments, stockAdjustmentItems, stockBalances, stockMovements, stockTransferItems, stockTransfers, userPermissions, userRoles } from "./schema";
+import { accountGroups, branches, accountTransfers, financialAccounts, journalEntries, users, fiscalYears, accountingPeriods, auditLogs, journalLines, bankReconciliationItems, bankReconciliations, cashRegisterSessions, chartOfAccounts, companySettings, contacts, contactAddresses, customerProfiles, databaseBackups, daybookEntries, expenses, expenseAttachments, expenseCategories, expensePayments, purchaseOrders, goodsReceiptItems, goodsReceipts, purchaseInvoices, warehouses, inventoryCategories, notifications, products, openingStock, productVariants, sales, posSessionTransactions, posSessions, brands, units, purchaseDebitNotes, purchaseReturns, supplierProfiles, purchaseItems, purchaseOrderItems, purchasePayments, paymentMethods, purchaseRefunds, purchaseReturnItems, recurringExpenses, permissions, rolePermissions, roles, discounts, saleDiscounts, saleItems, salePayments, salesCreditNotes, salesReturns, salesRefunds, salesReturnItems, stockAdjustments, stockAdjustmentItems, stockBalances, stockMovements, stockTransferItems, stockTransfers, userPermissions, userRoles } from "./schema";
 
 export const accountGroupsRelations = relations(accountGroups, ({one, many}) => ({
 	accountGroup: one(accountGroups, {
@@ -426,7 +426,8 @@ export const expensePaymentsRelations = relations(expensePayments, ({one}) => ({
 	}),
 }));
 
-export const goodsReceiptsRelations = relations(goodsReceipts, ({one}) => ({
+export const goodsReceiptsRelations = relations(goodsReceipts, ({one, many}) => ({
+	goodsReceiptItems: many(goodsReceiptItems),
 	purchaseOrder: one(purchaseOrders, {
 		fields: [goodsReceipts.purchaseOrderId],
 		references: [purchaseOrders.purchaseOrderId]
@@ -734,6 +735,26 @@ export const purchaseItemsRelations = relations(purchaseItems, ({one, many}) => 
 		references: [productVariants.variantId]
 	}),
 	purchaseReturnItems: many(purchaseReturnItems),
+	goodsReceiptItems: many(goodsReceiptItems),
+}));
+
+export const goodsReceiptItemsRelations = relations(goodsReceiptItems, ({one}) => ({
+	goodsReceipt: one(goodsReceipts, {
+		fields: [goodsReceiptItems.receiptId],
+		references: [goodsReceipts.receiptId]
+	}),
+	purchaseItem: one(purchaseItems, {
+		fields: [goodsReceiptItems.purchaseItemId],
+		references: [purchaseItems.purchaseItemId]
+	}),
+	product: one(products, {
+		fields: [goodsReceiptItems.productId],
+		references: [products.productId]
+	}),
+	productVariant: one(productVariants, {
+		fields: [goodsReceiptItems.variantId],
+		references: [productVariants.variantId]
+	}),
 }));
 
 export const purchaseOrderItemsRelations = relations(purchaseOrderItems, ({one}) => ({

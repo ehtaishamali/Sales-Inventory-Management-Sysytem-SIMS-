@@ -786,6 +786,26 @@ export const purchaseItems = mysqlTable("purchase_items", {
 	foreignKey({ columns: [table.purchaseId], foreignColumns: [purchaseInvoices.purchaseId], name: "fk_purchase_items_purchase" }).onDelete("cascade"),
 	foreignKey({ columns: [table.variantId], foreignColumns: [productVariants.variantId], name: "fk_purchase_items_variant" }),]);
 
+export const goodsReceiptItems = mysqlTable("goods_receipt_items", {
+	receiptItemId: bigint("receipt_item_id", { mode: "number", unsigned: true }).autoincrement().notNull(),
+	receiptId: bigint("receipt_id", { mode: "number", unsigned: true }).notNull(),
+	purchaseItemId: bigint("purchase_item_id", { mode: "number", unsigned: true }).notNull(),
+	productId: bigint("product_id", { mode: "number", unsigned: true }).notNull(),
+	variantId: bigint("variant_id", { mode: "number", unsigned: true }),
+	quantityReceived: decimal("quantity_received", { precision: 15, scale: 3 }).notNull(),
+	unitCost: decimal("unit_cost", { precision: 15, scale: 2 }).notNull(),
+},
+(table) => [
+	index("idx_goods_receipt_items_purchase_item").on(table.purchaseItemId),
+	primaryKey({ columns: [table.receiptItemId], name: "goods_receipt_items_receipt_item_id"}),
+	unique("uq_goods_receipt_item").on(table.receiptId, table.purchaseItemId),
+	check("chk_goods_receipt_item_quantity", sql`(\`quantity_received\` > 0)`),
+
+	foreignKey({ columns: [table.productId], foreignColumns: [products.productId], name: "fk_goods_receipt_items_product" }),
+	foreignKey({ columns: [table.purchaseItemId], foreignColumns: [purchaseItems.purchaseItemId], name: "fk_goods_receipt_items_purchase_item" }),
+	foreignKey({ columns: [table.receiptId], foreignColumns: [goodsReceipts.receiptId], name: "fk_goods_receipt_items_receipt" }).onDelete("cascade"),
+	foreignKey({ columns: [table.variantId], foreignColumns: [productVariants.variantId], name: "fk_goods_receipt_items_variant" }),]);
+
 export const purchaseOrderItems = mysqlTable("purchase_order_items", {
 	poItemId: bigint("po_item_id", { mode: "number", unsigned: true }).autoincrement().notNull(),
 	purchaseOrderId: bigint("purchase_order_id", { mode: "number", unsigned: true }).notNull(),

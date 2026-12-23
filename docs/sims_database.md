@@ -12,6 +12,8 @@ The Drizzle definitions and relations are maintained in `drizzle/schema.ts` and 
 
 Every ERP procedure now requires both authentication and a permission for the active default branch. Permissions are resolved from an explicit user grant or an active role assignment scoped to that branch (a global role assignment also applies); an explicit user denial overrides grants. Users without a matching grant are denied. The trusted platform owner, resolved server-side as an application admin, retains the existing administrative bypass. The `Salesperson` seed role does not receive accounting access.
 
+Unexpected tRPC procedure failures return a generic user-facing message; internal logs include only a whitelisted error code and never the SQL statement, query parameters, or database message. Expected validation and authorization errors keep their specific safe messages.
+
 The authenticated `erp` tRPC router backs the module screens in `Home.tsx`:
 
 - Dashboard summary; inventory options, product list and product creation.
@@ -205,3 +207,5 @@ HAVING ABS(SUM(jl.debit) - SUM(jl.credit)) > 0.001;
 The fresh-install/repeatability integration test is `scripts/test-mysql-bootstrap.mjs`. Run it against a disposable, empty MySQL 8.4 database whose name begins with `sims_test_` by setting `SIMS_TEST_DATABASE_URL`; it refuses other database names and checks that the database starts empty.
 
 The ERP authorization integration test is `scripts/test-erp-authorization.ts`. It uses the same isolated MySQL 8.4 database-name guard and exercises role grants, direct user grants and denials, accounting separation, and branch isolation.
+
+The safe-error integration test is `scripts/test-erp-safe-errors.ts`. It triggers a database uniqueness violation through an ERP procedure and verifies that the response and server log contain no SQL or user-supplied values.

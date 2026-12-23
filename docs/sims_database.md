@@ -10,6 +10,8 @@ The central accounting engine owns official financial truth. Operational transac
 
 The Drizzle definitions and relations are maintained in `drizzle/schema.ts` and `drizzle/relations.ts`. The registered migration journal is the source of deployment order; `drizzle-kit generate` currently reports no schema drift.
 
+Every ERP procedure now requires both authentication and a permission for the active default branch. Permissions are resolved from an explicit user grant or an active role assignment scoped to that branch (a global role assignment also applies); an explicit user denial overrides grants. Users without a matching grant are denied. The trusted platform owner, resolved server-side as an application admin, retains the existing administrative bypass. The `Salesperson` seed role does not receive accounting access.
+
 The authenticated `erp` tRPC router backs the module screens in `Home.tsx`:
 
 - Dashboard summary; inventory options, product list and product creation.
@@ -191,12 +193,15 @@ HAVING ABS(SUM(jl.debit) - SUM(jl.credit)) > 0.001;
 ## Migration and backup strategy
 
 1. Back up the database immediately before migrations and retain a pre-migration restore point.
-2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, then `0004_bootstrap_seed`.
+2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, `0004_bootstrap_seed`, then `0005_role_permissions`.
 3. `0002_complete_sims_schema.sql` is idempotent for databases where the schema was previously applied manually. `0003_schema_orm_parity.sql` normalizes MySQL's `TINYINT(1)` display width to Drizzle's `TINYINT` representation without changing values or defaults.
 4. `0004_bootstrap_seed.sql` installs repeatable baseline roles, permissions, payment methods, units, categories, account groups, default branch, warehouse, chart of accounts, and cash account. It intentionally does not seed tax rates; configure tax rules for the business and applicable period.
-5. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
-6. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
-7. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
-8. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.
+5. `0005_role_permissions.sql` adds the required ERP permissions and least-privilege seed role grants. It does not assign users to roles; access is denied until a trusted administrator provisions the assignment.
+6. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
+7. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
+8. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
+9. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.
 
 The fresh-install/repeatability integration test is `scripts/test-mysql-bootstrap.mjs`. Run it against a disposable, empty MySQL 8.4 database whose name begins with `sims_test_` by setting `SIMS_TEST_DATABASE_URL`; it refuses other database names and checks that the database starts empty.
+
+The ERP authorization integration test is `scripts/test-erp-authorization.ts`. It uses the same isolated MySQL 8.4 database-name guard and exercises role grants, direct user grants and denials, accounting separation, and branch isolation.

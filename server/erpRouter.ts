@@ -26,7 +26,8 @@ import {
   warehouses,
 } from "../drizzle/schema";
 import { getDb } from "./db";
-import { adminProcedure, protectedProcedure, router } from "./_core/trpc";
+import { adminProcedure, router } from "./_core/trpc";
+import { erpProcedure } from "./_core/erpAuthorization";
 
 const productInput = z.object({
   sku: z.string().trim().min(1).max(100),
@@ -72,7 +73,7 @@ async function requiredDb() {
 
 async function getDefaultBranch(db: Awaited<ReturnType<typeof requiredDb>>) {
   const [branch] = await db.select().from(branches)
-    .where(and(eq(branches.status, 1), eq(branches.isDefault, 1))).limit(1);
+    .where(and(eq(branches.status, 1), eq(branches.isDefault, 1), isNull(branches.deletedAt))).limit(1);
   if (!branch) {
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Set up an active default branch before using ERP modules." });
   }
@@ -81,7 +82,8 @@ async function getDefaultBranch(db: Awaited<ReturnType<typeof requiredDb>>) {
 
 async function getDefaultWarehouse(db: Awaited<ReturnType<typeof requiredDb>>, branchId: number) {
   const [warehouse] = await db.select().from(warehouses)
-    .where(and(eq(warehouses.branchId, branchId), eq(warehouses.status, 1))).orderBy(asc(warehouses.warehouseId)).limit(1);
+    .where(and(eq(warehouses.branchId, branchId), eq(warehouses.status, 1), isNull(warehouses.deletedAt)))
+    .orderBy(asc(warehouses.warehouseId)).limit(1);
   if (!warehouse) {
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Create an active warehouse for the default branch first." });
   }
@@ -98,7 +100,7 @@ function decimal(value: number) {
 
 export const erpRouter = router({
   dashboard: router({
-    summary: protectedProcedure.query(async () => {
+    summary: erpProcedure("dashboard", "view").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       const [salesSummary] = await db.select({
@@ -114,8 +116,13 @@ export const erpRouter = router({
         total: sql<string>`coalesce(sum(${expenses.totalAmount}), 0)`,
       }).from(expenses).where(and(eq(expenses.branchId, branch.branchId), eq(expenses.approvalStatus, "APPROVED")));
       const [productSummary] = await db.select({
-        count: sql<number>`count(*)`,
-      }).from(products).where(and(eq(products.status, 1), isNull(products.deletedAt)));
+        count: sql<number>`count(distinct ${products.productId})`,
+      }).from(products)
+        .innerJoin(stockBalances, and(
+          eq(stockBalances.productId, products.productId),
+          eq(stockBalances.branchId, branch.branchId),
+        ))
+        .where(and(eq(products.status, 1), isNull(products.deletedAt)));
       const [contactSummary] = await db.select({
         count: sql<number>`count(*)`,
       }).from(contacts).where(and(eq(contacts.branchId, branch.branchId), eq(contacts.status, 1), isNull(contacts.deletedAt)));
@@ -130,10 +137,10 @@ export const erpRouter = router({
   }),
 
   inventory: router({
-    options: protectedProcedure.query(async () => {
+    options: erpProcedure("inventory", "view").query(async () => {
       const db = await requiredDb();
       const [branch] = await db.select().from(branches)
-        .where(and(eq(branches.status, 1), eq(branches.isDefault, 1))).limit(1);
+        .where(and(eq(branches.status, 1), eq(branches.isDefault, 1), isNull(branches.deletedAt))).limit(1);
       const [categoryRows, unitRows, warehouseRows] = await Promise.all([
         db.select({ id: inventoryCategories.categoryId, name: inventoryCategories.categoryName })
           .from(inventoryCategories).where(eq(inventoryCategories.status, 1)).orderBy(asc(inventoryCategories.categoryName)),
@@ -144,7 +151,7 @@ export const erpRouter = router({
       ]);
       return { categories: categoryRows, units: unitRows, warehouses: warehouseRows };
     }),
-    list: protectedProcedure.input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
+    list: erpProcedure("inventory", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       const query = db.select({
@@ -161,7 +168,7 @@ export const erpRouter = router({
       }).from(products)
         .innerJoin(inventoryCategories, eq(products.categoryId, inventoryCategories.categoryId))
         .innerJoin(units, eq(products.unitId, units.unitId))
-        .leftJoin(stockBalances, and(
+        .innerJoin(stockBalances, and(
           eq(stockBalances.productId, products.productId),
           eq(stockBalances.branchId, branch.branchId),
         ))
@@ -175,7 +182,7 @@ export const erpRouter = router({
       const rows = await query;
       return rows.map(row => ({ ...row, quantityOnHand: Number(row.quantityOnHand) }));
     }),
-    create: protectedProcedure.input(productInput).mutation(async ({ ctx, input }) => {
+    create: erpProcedure("inventory", "create").input(productInput).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       const warehouse = await getDefaultWarehouse(db, branch.branchId);
@@ -207,7 +214,7 @@ export const erpRouter = router({
   }),
 
   contacts: router({
-    list: protectedProcedure.input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
+    list: erpProcedure("contacts", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       const rows = await db.select({
@@ -231,7 +238,7 @@ export const erpRouter = router({
         .orderBy(desc(contacts.createdAt)).limit(500);
       return rows;
     }),
-    create: protectedProcedure.input(contactInput).mutation(async ({ input }) => {
+    create: erpProcedure("contacts", "create").input(contactInput).mutation(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.transaction(async tx => {
@@ -259,7 +266,7 @@ export const erpRouter = router({
   }),
 
   sales: router({
-    list: protectedProcedure.input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
+    list: erpProcedure("sales", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select({
@@ -283,18 +290,30 @@ export const erpRouter = router({
         ))
         .orderBy(desc(sales.saleDate)).limit(500);
     }),
-    options: protectedProcedure.query(async () => {
+    options: erpProcedure("sales", "create").query(async () => {
       const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
       const [customerRows, productRows] = await Promise.all([
         db.select({ id: customerProfiles.customerId, name: contacts.contactName })
           .from(customerProfiles).innerJoin(contacts, eq(customerProfiles.contactId, contacts.contactId))
-          .where(and(eq(contacts.status, 1), isNull(contacts.deletedAt))).orderBy(asc(contacts.contactName)),
+          .where(and(
+            eq(contacts.branchId, branch.branchId),
+            eq(contacts.status, 1),
+            isNull(contacts.deletedAt),
+          )).orderBy(asc(contacts.contactName)),
         db.select({ id: products.productId, name: products.productName, sku: products.sku, price: products.sellingPrice })
-          .from(products).where(and(eq(products.status, 1), isNull(products.deletedAt))).orderBy(asc(products.productName)),
+          .from(products)
+          .innerJoin(stockBalances, and(
+            eq(stockBalances.productId, products.productId),
+            eq(stockBalances.branchId, branch.branchId),
+          ))
+          .where(and(eq(products.status, 1), isNull(products.deletedAt)))
+          .groupBy(products.productId)
+          .orderBy(asc(products.productName)),
       ]);
       return { customers: customerRows, products: productRows };
     }),
-    createDraft: protectedProcedure.input(z.object({
+    createDraft: erpProcedure("sales", "create").input(z.object({
       customerId: z.number().int().positive().optional(),
       lines: documentLines,
     })).mutation(async ({ ctx, input }) => {
@@ -302,14 +321,25 @@ export const erpRouter = router({
       const branch = await getDefaultBranch(db);
       const warehouse = await getDefaultWarehouse(db, branch.branchId);
       const productIds = [...new Set(input.lines.map(line => line.productId))];
-      const selectedProducts = await db.select().from(products)
+      const selectedProductRows = await db.select({ product: products }).from(products)
+        .innerJoin(stockBalances, and(
+          eq(stockBalances.productId, products.productId),
+          eq(stockBalances.branchId, branch.branchId),
+        ))
         .where(and(inArray(products.productId, productIds), eq(products.status, 1), isNull(products.deletedAt)));
-      if (selectedProducts.length !== productIds.length) {
+      const selectedProducts = selectedProductRows.map(row => row.product);
+      if (new Set(selectedProducts.map(product => product.productId)).size !== productIds.length) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected products are unavailable." });
       }
       if (input.customerId) {
-        const [customer] = await db.select().from(customerProfiles)
-          .where(eq(customerProfiles.customerId, input.customerId)).limit(1);
+        const [customer] = await db.select({ customerId: customerProfiles.customerId }).from(customerProfiles)
+          .innerJoin(contacts, eq(customerProfiles.contactId, contacts.contactId))
+          .where(and(
+            eq(customerProfiles.customerId, input.customerId),
+            eq(contacts.branchId, branch.branchId),
+            eq(contacts.status, 1),
+            isNull(contacts.deletedAt),
+          )).limit(1);
         if (!customer) throw new TRPCError({ code: "BAD_REQUEST", message: "Selected customer was not found." });
       }
       const productById = new Map(selectedProducts.map(product => [product.productId, product]));
@@ -349,7 +379,7 @@ export const erpRouter = router({
   }),
 
   purchases: router({
-    list: protectedProcedure.input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
+    list: erpProcedure("purchases", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select({
@@ -373,31 +403,54 @@ export const erpRouter = router({
         ))
         .orderBy(desc(purchaseInvoices.purchaseDate)).limit(500);
     }),
-    options: protectedProcedure.query(async () => {
+    options: erpProcedure("purchases", "create").query(async () => {
       const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
       const [supplierRows, productRows] = await Promise.all([
         db.select({ id: supplierProfiles.supplierId, name: contacts.contactName })
           .from(supplierProfiles).innerJoin(contacts, eq(supplierProfiles.contactId, contacts.contactId))
-          .where(and(eq(contacts.status, 1), isNull(contacts.deletedAt))).orderBy(asc(contacts.contactName)),
+          .where(and(
+            eq(contacts.branchId, branch.branchId),
+            eq(contacts.status, 1),
+            isNull(contacts.deletedAt),
+          )).orderBy(asc(contacts.contactName)),
         db.select({ id: products.productId, name: products.productName, sku: products.sku, cost: products.purchasePrice })
-          .from(products).where(and(eq(products.status, 1), isNull(products.deletedAt))).orderBy(asc(products.productName)),
+          .from(products)
+          .innerJoin(stockBalances, and(
+            eq(stockBalances.productId, products.productId),
+            eq(stockBalances.branchId, branch.branchId),
+          ))
+          .where(and(eq(products.status, 1), isNull(products.deletedAt)))
+          .groupBy(products.productId)
+          .orderBy(asc(products.productName)),
       ]);
       return { suppliers: supplierRows, products: productRows };
     }),
-    createDraft: protectedProcedure.input(z.object({
+    createDraft: erpProcedure("purchases", "create").input(z.object({
       supplierId: z.number().int().positive(),
       lines: documentLines,
     })).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       const warehouse = await getDefaultWarehouse(db, branch.branchId);
-      const [supplier] = await db.select().from(supplierProfiles)
-        .where(eq(supplierProfiles.supplierId, input.supplierId)).limit(1);
+      const [supplier] = await db.select({ supplierId: supplierProfiles.supplierId }).from(supplierProfiles)
+        .innerJoin(contacts, eq(supplierProfiles.contactId, contacts.contactId))
+        .where(and(
+          eq(supplierProfiles.supplierId, input.supplierId),
+          eq(contacts.branchId, branch.branchId),
+          eq(contacts.status, 1),
+          isNull(contacts.deletedAt),
+        )).limit(1);
       if (!supplier) throw new TRPCError({ code: "BAD_REQUEST", message: "Selected supplier was not found." });
       const productIds = [...new Set(input.lines.map(line => line.productId))];
-      const selectedProducts = await db.select().from(products)
+      const selectedProductRows = await db.select({ product: products }).from(products)
+        .innerJoin(stockBalances, and(
+          eq(stockBalances.productId, products.productId),
+          eq(stockBalances.branchId, branch.branchId),
+        ))
         .where(and(inArray(products.productId, productIds), eq(products.status, 1), isNull(products.deletedAt)));
-      if (selectedProducts.length !== productIds.length) {
+      const selectedProducts = selectedProductRows.map(row => row.product);
+      if (new Set(selectedProducts.map(product => product.productId)).size !== productIds.length) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected products are unavailable." });
       }
       const productById = new Map(selectedProducts.map(product => [product.productId, product]));
@@ -436,12 +489,12 @@ export const erpRouter = router({
   }),
 
   expenses: router({
-    options: protectedProcedure.query(async () => {
+    options: erpProcedure("expenses", "create").query(async () => {
       const db = await requiredDb();
       return db.select({ id: expenseCategories.categoryId, name: expenseCategories.categoryName })
         .from(expenseCategories).where(eq(expenseCategories.status, 1)).orderBy(asc(expenseCategories.categoryName));
     }),
-    list: protectedProcedure.input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
+    list: erpProcedure("expenses", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select({
@@ -462,7 +515,7 @@ export const erpRouter = router({
         ))
         .orderBy(desc(expenses.expenseDate)).limit(500);
     }),
-    createPending: protectedProcedure.input(expenseInput).mutation(async ({ ctx, input }) => {
+    createPending: erpProcedure("expenses", "create").input(expenseInput).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       const [category] = await db.select().from(expenseCategories)
@@ -488,13 +541,13 @@ export const erpRouter = router({
   }),
 
   dayBook: router({
-    list: protectedProcedure.query(async () => {
+    list: erpProcedure("daybook", "view").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select().from(daybookReport).where(eq(daybookReport.branchId, branch.branchId))
         .orderBy(desc(daybookReport.transactionDate)).limit(500);
     }),
-    accounts: protectedProcedure.query(async () => {
+    accounts: erpProcedure("daybook", "view").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select({
@@ -508,7 +561,7 @@ export const erpRouter = router({
   }),
 
   accounting: router({
-    journals: protectedProcedure.query(async () => {
+    journals: erpProcedure("accounting", "view").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select({
@@ -524,7 +577,7 @@ export const erpRouter = router({
         .where(eq(journalEntries.branchId, branch.branchId))
         .groupBy(journalEntries.journalId).orderBy(desc(journalEntries.journalDate)).limit(500);
     }),
-    trialBalance: protectedProcedure.query(async () => {
+    trialBalance: erpProcedure("accounting", "view").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
       return db.select({

@@ -29,6 +29,7 @@ function createDb(uri: string) {
     maxIdle: 5,
     idleTimeout: IDLE_TIMEOUT_MS,
   });
+  _pool = pool;
 
   // Retry a read once on another connection when its connection was lost.
   // Writes are not retried: a lost connection cannot tell whether they applied.
@@ -49,6 +50,7 @@ function createDb(uri: string) {
 }
 
 let _db: ReturnType<typeof createDb> | null = null;
+let _pool: ReturnType<typeof mysql.createPool> | null = null;
 
 // Lazily create the drizzle instance so local tooling can run without a DB.
 export async function getDb() {
@@ -61,6 +63,12 @@ export async function getDb() {
     }
   }
   return _db;
+}
+
+export async function closeDb() {
+  if (_pool) await _pool.end();
+  _pool = null;
+  _db = null;
 }
 
 function getAffectedRows(result: unknown): number {

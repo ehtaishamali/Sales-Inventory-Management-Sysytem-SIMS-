@@ -209,3 +209,5 @@ The fresh-install/repeatability integration test is `scripts/test-mysql-bootstra
 The ERP authorization integration test is `scripts/test-erp-authorization.ts`. It uses the same isolated MySQL 8.4 database-name guard and exercises role grants, direct user grants and denials, accounting separation, and branch isolation.
 
 The safe-error integration test is `scripts/test-erp-safe-errors.ts`. It triggers a database uniqueness violation through an ERP procedure and verifies that the response and server log contain no SQL or user-supplied values.
+
+Run all three isolated integration suites using `scripts/test-mysql-84.sh`. It builds the backend image, creates a temporary private Docker network and MySQL 8.4 container, uses only disposable databases named `sims_test_*`, then removes the test container and network. It does not connect to or alter the application database volume.

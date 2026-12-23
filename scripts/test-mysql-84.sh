@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+
+test_id="sims-mysql-test-$$"
+network="${test_id}-network"
+mysql_container="${test_id}-mysql"
+mysql_root_password="sims_test_root"
+mysql_user="sims_test_user"
+mysql_password="sims_test_password"
+image="sims-erp-backend:latest"
+
+cleanup() {
+  docker rm -f "$mysql_container" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT HUP INT TERM
+
+docker compose build backend
+docker network create "$network" >/dev/null
+docker run -d \
+  --name "$mysql_container" \
+  --network "$network" \
+  --network-alias mysql-test \
+  --health-cmd="mysqladmin ping --silent -h 127.0.0.1 -uroot -p$mysql_root_password" \
+  --health-interval=2s \
+  --health-timeout=3s \
+  --health-retries=60 \
+  -e MYSQL_ROOT_PASSWORD="$mysql_root_password" \
+  -e MYSQL_DATABASE=sims_test_bootstrap \
+  -e MYSQL_USER="$mysql_user" \
+  -e MYSQL_PASSWORD="$mysql_password" \
+  mysql:8.4 >/dev/null
+
+ready=0
+for attempt in $(seq 1 60); do
+  status=$(docker inspect --format '{{.State.Health.Status}}' "$mysql_container")
+  if [ "$status" = "healthy" ]; then
+    ready=1
+    break
+  fi
+  if [ "$status" = "unhealthy" ]; then
+    docker logs "$mysql_container"
+    exit 1
+  fi
+  sleep 2
+done
+if [ "$ready" -ne 1 ]; then
+  docker logs "$mysql_container"
+  echo "Temporary MySQL 8.4 did not become ready." >&2
+  exit 1
+fi
+
+docker exec "$mysql_container" mysql -uroot -p"$mysql_root_password" -e "
+CREATE DATABASE sims_test_authorization;
+CREATE DATABASE sims_test_safe_errors;
+GRANT ALL PRIVILEGES ON sims_test_authorization.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_safe_errors.* TO '$mysql_user'@'%';
+"
+
+run_test() {
+  test_database=$1
+  test_file=$2
+  echo "Running $test_file on MySQL 8.4 ($test_database)"
+  docker run --rm \
+    --network "$network" \
+    -v "$PWD:/workspace" \
+    -w /workspace \
+    -e "SIMS_TEST_DATABASE_URL=mysql://$mysql_user:$mysql_password@mysql-test:3306/$test_database" \
+    --entrypoint /app/node_modules/.bin/tsx \
+    "$image" "$test_file"
+}
+
+run_test sims_test_bootstrap scripts/test-mysql-bootstrap.mjs
+run_test sims_test_authorization scripts/test-erp-authorization.ts
+run_test sims_test_safe_errors scripts/test-erp-safe-errors.ts
+
+echo "All SIMS MySQL 8.4 integration tests passed."

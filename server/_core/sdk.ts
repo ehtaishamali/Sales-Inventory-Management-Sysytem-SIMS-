@@ -24,6 +24,21 @@ export type SessionPayload = {
   name: string;
 };
 
+function publicUser(user: User): AuthenticatedUser {
+  return {
+    id: user.id,
+    openId: user.openId,
+    name: user.name,
+    email: user.email,
+    loginMethod: user.loginMethod,
+    teamRole: user.teamRole,
+    role: user.role,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    lastSignedIn: user.lastSignedIn,
+  };
+}
+
 const EXCHANGE_TOKEN_PATH = `/webdev.v1.WebDevAuthPublicService/ExchangeToken`;
 const GET_USER_INFO_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInfo`;
 const GET_USER_INFO_WITH_JWT_PATH = `/webdev.v1.WebDevAuthPublicService/GetUserInfoWithJwt`;
@@ -90,14 +105,7 @@ export function classifyAuthError(error: unknown): string {
 }
 
 class OAuthService {
-  constructor(private client: ReturnType<typeof axios.create>) {
-    console.log("[OAuth] Initialized with baseURL:", ENV.oAuthServerUrl);
-    if (!ENV.oAuthServerUrl) {
-      console.error(
-        "[OAuth] ERROR: MANUS_OAUTH_API_URL is not configured! Set MANUS_OAUTH_API_URL environment variable."
-      );
-    }
-  }
+  constructor(private client: ReturnType<typeof axios.create>) {}
 
   private decodeState(state: string): string {
     return decodeOAuthState(state).redirectUri;
@@ -354,7 +362,10 @@ export class SDKServer {
 
   private getSessionSecret() {
     const secret = ENV.cookieSecret;
-    if (!secret) throw new Error("MANUS_JWT_SECRET is unavailable");
+    if (!secret) throw new Error("SIMS_SESSION_SECRET is unavailable");
+    if (ENV.isProduction && secret.length < 32) {
+      throw new Error("SIMS_SESSION_SECRET must be at least 32 characters in production");
+    }
     return new TextEncoder().encode(secret);
   }
 
@@ -554,6 +565,11 @@ export class SDKServer {
       needsReread = true;
       await state.inFlight;
     }
+    if (user.loginMethod === "local") {
+      await db.upsertUser({ openId: sessionUserId, lastSignedIn: signedInAt });
+      return { ...publicUser(user), teamRole: null };
+    }
+
     const initialRole = normalizeTeamRole(user.teamRole);
     if (!didFirstSync && initialRole) {
       const isFreshSnapshot =
@@ -592,14 +608,14 @@ export class SDKServer {
       state?.lastSuccess !== undefined &&
       state.role === role &&
       Date.now() - state.lastSuccess <= this.getTeamRoleMaxStaleMs();
-    return { ...user, teamRole: role && verified ? role : null };
+    return { ...publicUser(user), teamRole: role && verified ? role : null };
   }
 }
 
 const CRON_OPEN_ID_PREFIX = "cron_";
 
 /** Result of `sdk.authenticateRequest`. Cron callbacks set `isCron=true` and `taskUid`; see `the Webdev skill references/scheduled-work.md`. */
-export type AuthenticatedUser = User & {
+export type AuthenticatedUser = Omit<User, "authPasswordHash" | "failedLoginAttempts" | "lockedUntil"> & {
   taskUid?: string;
   isCron?: boolean;
 };

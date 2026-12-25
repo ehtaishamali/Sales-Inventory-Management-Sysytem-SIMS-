@@ -5,7 +5,6 @@ import {
   ChevronRight, ClipboardList, FileText, LayoutDashboard, Menu, Package, Plus,
   Search, ShieldCheck, ShoppingCart, Store, Users, Wallet, X,
 } from "lucide-react";
-import { startLogin } from "@/const";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
 
@@ -211,7 +210,7 @@ export default function Home() {
           <div className="breadcrumbs"><span>SIMS</span><ChevronRight size={15} /><b>{info.title}</b></div>
           <div className="top-actions">
             <label className="global-search"><Search size={16} /><input value={search} onChange={event => setSearch(event.target.value)} placeholder="Search this module…" aria-label="Search current module" /></label>
-            <button className="profile-button" onClick={() => signedIn ? toast.message(me.data?.email || me.data?.name || "Signed in") : startLogin()}>
+            <button className="profile-button" onClick={() => signedIn ? toast.message(me.data?.email || me.data?.name || "Signed in") : setLocation("/login")}>
               <span className="profile-label"><b>{me.data?.name || "Sign in"}</b><small>{me.data?.email || "Authentication required"}</small></span>
             </button>
           </div>
@@ -225,7 +224,7 @@ export default function Home() {
           {!signedIn && <div className="panel notice-panel" role="status">
             <b>Sign in to load live ERP data</b>
             <p>These module screens read from your database and require an authenticated account.</p>
-            <button className="button button-primary" onClick={startLogin}>Sign in <ArrowRight size={15} /></button>
+            <button className="button button-primary" onClick={() => setLocation("/login")}>Sign in <ArrowRight size={15} /></button>
           </div>}
           {signedIn && currentError && <div className="panel notice-panel error-panel" role="alert">
             <b>Could not load {info.title.toLowerCase()}</b><p>{currentError.message}</p>

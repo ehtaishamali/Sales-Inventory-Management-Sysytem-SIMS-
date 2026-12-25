@@ -54,9 +54,11 @@ docker exec "$mysql_container" mysql -uroot -p"$mysql_root_password" -e "
 CREATE DATABASE sims_test_authorization;
 CREATE DATABASE sims_test_safe_errors;
 CREATE DATABASE sims_test_stock;
+CREATE DATABASE sims_test_authentication;
 GRANT ALL PRIVILEGES ON sims_test_authorization.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_safe_errors.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_stock.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_authentication.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_stock.* TO '$mysql_user'@'%';
 "
 
@@ -77,5 +79,6 @@ run_test sims_test_bootstrap scripts/test-mysql-bootstrap.mjs
 run_test sims_test_authorization scripts/test-erp-authorization.ts
 run_test sims_test_safe_errors scripts/test-erp-safe-errors.ts
 run_test sims_test_stock scripts/test-erp-stock.ts
+run_test sims_test_authentication scripts/test-erp-auth.ts
 
 echo "All SIMS MySQL 8.4 integration tests passed."

@@ -70,10 +70,17 @@ describe("current platform integration", () => {
   });
   it("uses a distinct secure app cookie behind the HTTPS Preview proxy", () => {
     expect(COOKIE_NAME).not.toBe("app_session_id");
-    expect(getSessionCookieOptions({ protocol: "http", headers: {} } as never)).toMatchObject({ secure: true, httpOnly: true, sameSite: "none" });
+    expect(getSessionCookieOptions({ protocol: "http", secure: false, headers: { "x-forwarded-proto": "https" } } as never)).toMatchObject({ secure: true, httpOnly: true, sameSite: "none" });
+  });
+  it("uses a host-compatible cookie for direct local HTTP development", () => {
+    expect(getSessionCookieOptions({ protocol: "http", secure: false, headers: {} } as never)).toMatchObject({ secure: false, httpOnly: true, sameSite: "lax" });
+  });
+  it("uses a same-site session cookie for local password authentication over HTTPS", () => {
+    expect(getSessionCookieOptions({ protocol: "https", secure: true, headers: {} } as never, { crossSite: false })).toMatchObject({ secure: true, httpOnly: true, sameSite: "lax" });
   });
   it("binds signed app sessions to this project and accepts an empty display name", async () => {
     vi.stubEnv("MANUS_PROJECT_ID", "project-test");
+    vi.stubEnv("SIMS_SESSION_SECRET", "unit-test-signing-key-never-deployed");
     vi.stubEnv("MANUS_JWT_SECRET", "unit-test-signing-key-never-deployed");
     const token = await sdk.signSession({ openId: "user-test", appId: "project-test", name: "" });
     expect(await sdk.verifySession(token)).toMatchObject({ openId: "user-test" });
@@ -81,6 +88,7 @@ describe("current platform integration", () => {
     expect(await sdk.verifySession(token)).toBeNull();
   });
   it("issues app sessions that pass a login max-age check", async () => {
+    vi.stubEnv("SIMS_SESSION_SECRET", "unit-test-signing-key-never-deployed");
     vi.stubEnv("MANUS_JWT_SECRET", "unit-test-signing-key-never-deployed");
     const token = await sdk.signSession({ openId: "user-test", appId: "project-test", name: "" });
     // jose's maxTokenAge rejects tokens without an issued-at time.

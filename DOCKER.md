@@ -19,18 +19,33 @@ cp .env.example .env
 ```
 
 Replace all example secret values before starting. Use distinct, long random
-values for `DB_PASSWORD`, `DB_ROOT_PASSWORD`, and `MANUS_JWT_SECRET`; hexadecimal
+values for `DB_PASSWORD`, `DB_ROOT_PASSWORD`, and `SIMS_SESSION_SECRET`; hexadecimal
 database passwords avoid URL-reserved characters in the existing
 `DATABASE_URL` configuration. Keep `.env` private and out of source control.
 `APP_PORT` chooses the host port (8080 by default). MySQL is not published on a
 host port.
 
-The app’s existing sign-in flow uses the Manus OAuth platform. Set
-`MANUS_PROJECT_ID`, `MANUS_OAUTH_API_URL`, and `MANUS_OAUTH_PORTAL_URL` to the
-values for the deployed Manus project to enable platform login. Optional
-platform-backed features may also need `MANUS_API_URL`, `MANUS_API_KEY`, and
-`MANUS_API_BROWSER_KEY`. Leave these empty only if those features are not used;
-this Docker setup does not replace or emulate the platform services.
+Sign-in uses self-hosted email/password accounts. After the first start, create
+the initial administrator using a strong password supplied interactively
+through environment variables (do not put it in a committed file):
+
+```sh
+read -r -p 'Admin email: ' SIMS_ADMIN_EMAIL
+read -r -s -p 'Admin password (12+ characters): ' SIMS_ADMIN_PASSWORD
+printf '\n'
+export SIMS_ADMIN_EMAIL SIMS_ADMIN_PASSWORD
+SIMS_ADMIN_NAME='SIMS Administrator' docker compose run --rm \
+  -e SIMS_ADMIN_EMAIL -e SIMS_ADMIN_PASSWORD -e SIMS_ADMIN_NAME \
+  backend node dist/create-local-admin.js
+unset SIMS_ADMIN_EMAIL SIMS_ADMIN_PASSWORD
+```
+
+The command refuses to overwrite an existing account. The application stores a
+scrypt password hash, locks an account after five failed attempts for 15
+minutes, and sets a 12-hour HTTP-only session cookie. Optional legacy platform
+integrations may use `MANUS_PROJECT_ID`, `MANUS_OAUTH_API_URL`,
+`MANUS_OAUTH_PORTAL_URL`, `MANUS_API_URL`, `MANUS_API_KEY`, and
+`MANUS_API_BROWSER_KEY`; they are not required for SIMS sign-in.
 
 ## Start and stop
 

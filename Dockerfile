@@ -7,7 +7,7 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches ./patches
 RUN CI=1 pnpm install --frozen-lockfile
 COPY . .
-RUN pnpm build
+RUN pnpm build && ./node_modules/.bin/esbuild scripts/create-local-admin.ts --platform=node --packages=external --bundle --format=esm --outfile=dist/create-local-admin.js
 
 # The backend keeps the existing Node server and its Drizzle migration tooling.
 FROM node:22-bookworm-slim AS backend

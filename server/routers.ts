@@ -2,15 +2,21 @@ import { COOKIE_NAME } from "@shared/const";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { protectedProcedure, publicProcedure, router } from "./_core/trpc";
-import { businessRecords } from "../drizzle/schema";
+import { businessRecords, users } from "../drizzle/schema";
 import { getDb } from "./db";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { erpRouter } from "./erpRouter";
+import { sdk } from "./_core/sdk";
+import { hashPassword, verifyPassword } from "./_core/passwords";
 
 const recordModule = z.enum(["inventory", "sales", "purchases", "contacts", "day-book", "expenses", "accounting", "administration"]);
 const recordStatus = z.enum(["Paid", "Pending", "Overdue", "Open", "Received", "Draft"]);
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_FAILED_LOGINS = 5;
+const LOCKOUT_MS = 15 * 60 * 1000;
+const DUMMY_PASSWORD_HASH = hashPassword("SIMS invalid user dummy password");
 const recordInput = z.object({
   module: recordModule,
   title: z.string().trim().min(1).max(180),
@@ -31,8 +37,82 @@ export const appRouter = router({
   system: systemRouter,
   auth: router({
     me: publicProcedure.query(opts => opts.ctx.user),
+    login: publicProcedure.input(z.object({
+      email: z.string().trim().email().max(320),
+      password: z.string().min(1).max(256),
+    })).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const normalizedEmail = input.email.toLowerCase();
+      const now = new Date();
+      const authenticatedUser = await db.transaction(async tx => {
+        const matchingUsers = await tx.select().from(users)
+          .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+          .limit(2)
+          .for("update");
+        if (matchingUsers.length !== 1) {
+          await verifyPassword(input.password, await DUMMY_PASSWORD_HASH);
+          return null;
+        }
+
+        const user = matchingUsers[0]!;
+        if (user.lockedUntil && user.lockedUntil.getTime() > now.getTime()) {
+          await verifyPassword(input.password, user.authPasswordHash ?? await DUMMY_PASSWORD_HASH);
+          return null;
+        }
+        const passwordMatches = user.authPasswordHash
+          ? await verifyPassword(input.password, user.authPasswordHash)
+          : (await verifyPassword(input.password, await DUMMY_PASSWORD_HASH), false);
+        if (!passwordMatches) {
+          const previousAttempts = user.lockedUntil && user.lockedUntil.getTime() <= now.getTime()
+            ? 0
+            : user.failedLoginAttempts;
+          const failedLoginAttempts = previousAttempts + 1;
+          await tx.update(users).set({
+            failedLoginAttempts,
+            lockedUntil: failedLoginAttempts >= MAX_FAILED_LOGINS
+              ? new Date(now.getTime() + LOCKOUT_MS)
+              : null,
+          }).where(eq(users.id, user.id));
+          return null;
+        }
+
+        await tx.update(users).set({
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+          lastSignedIn: now,
+        }).where(eq(users.id, user.id));
+        return user;
+      });
+
+      if (!authenticatedUser) {
+        throw new TRPCError({ code: "UNAUTHORIZED", message: "Invalid email or password." });
+      }
+
+      let sessionToken: string;
+      try {
+        sessionToken = await sdk.createSessionToken(authenticatedUser.openId, {
+          name: authenticatedUser.name ?? "",
+          expiresInMs: SESSION_TTL_MS,
+        });
+      } catch {
+        throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Sign-in is temporarily unavailable." });
+      }
+      ctx.res.cookie(COOKIE_NAME, sessionToken, {
+        ...getSessionCookieOptions(ctx.req, { crossSite: false }),
+        maxAge: SESSION_TTL_MS,
+      });
+      return {
+        success: true as const,
+        user: {
+          id: authenticatedUser.id,
+          email: authenticatedUser.email,
+          name: authenticatedUser.name,
+          role: authenticatedUser.role,
+        },
+      };
+    }),
     logout: publicProcedure.mutation(({ ctx }) => {
-      const cookieOptions = getSessionCookieOptions(ctx.req);
+      const cookieOptions = getSessionCookieOptions(ctx.req, { crossSite: ctx.user?.loginMethod !== "local" });
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
       return {
         success: true,

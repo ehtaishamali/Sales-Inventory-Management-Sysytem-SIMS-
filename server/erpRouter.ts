@@ -168,6 +168,43 @@ const supplierPaymentInput = z.object({
   path: ["amount"],
   message: "Payment amount must be greater than zero.",
 });
+const fiscalYearInput = z.object({
+  startDate: z.string().date(),
+  endDate: z.string().date(),
+}).refine(input => input.endDate >= input.startDate, {
+  path: ["endDate"],
+  message: "Fiscal year end date must be on or after its start date.",
+});
+
+function buildMonthlyPeriods(startDate: string, endDate: string) {
+  const monthNames = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+  ];
+  const [startYear, startMonth] = startDate.split("-").map(Number);
+  const [endYear, endMonth] = endDate.split("-").map(Number);
+  const periods: { periodName: string; startDate: string; endDate: string }[] = [];
+
+  for (let year = startYear, month = startMonth; year < endYear || (year === endYear && month <= endMonth);) {
+    const monthStart = `${year}-${String(month).padStart(2, "0")}-01`;
+    const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const daysInMonth = [31, leapYear ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+    const monthEnd = `${year}-${String(month).padStart(2, "0")}-${daysInMonth}`;
+    periods.push({
+      periodName: `${monthNames[month - 1]} ${year}`,
+      startDate: startDate > monthStart ? startDate : monthStart,
+      endDate: endDate < monthEnd ? endDate : monthEnd,
+    });
+    if (month === 12) {
+      year += 1;
+      month = 1;
+    } else {
+      month += 1;
+    }
+  }
+
+  return periods;
+}
 
 function moneyToCents(value: string) {
   if (!JOURNAL_MONEY_PATTERN.test(value)) return 0n;
@@ -2509,12 +2546,88 @@ export const erpRouter = router({
   administration: router({
     overview: adminProcedure.query(async ({ ctx }) => {
       const db = await requiredDb();
-      const [branchRows, roleRows] = await Promise.all([
+      const [branchRows, roleRows, fiscalYearRows] = await Promise.all([
         db.select({ id: branches.branchId, code: branches.branchCode, name: branches.branchName, status: branches.status, isDefault: branches.isDefault })
           .from(branches).orderBy(asc(branches.branchName)),
         db.select().from(roles).orderBy(asc(roles.roleName)),
+        db.select({
+          fiscalYearId: fiscalYears.fiscalYearId,
+          branchId: fiscalYears.branchId,
+          yearName: fiscalYears.yearName,
+          startDate: fiscalYears.startDate,
+          endDate: fiscalYears.endDate,
+          status: fiscalYears.status,
+        }).from(fiscalYears).orderBy(desc(fiscalYears.startDate)),
       ]);
-      return { user: ctx.user, branches: branchRows, roles: roleRows };
+      return { user: ctx.user, branches: branchRows, roles: roleRows, fiscalYears: fiscalYearRows };
+    }),
+    createFiscalYear: adminProcedure.input(fiscalYearInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const periods = buildMonthlyPeriods(input.startDate, input.endDate);
+      const yearName = `FY ${input.startDate} to ${input.endDate}`;
+
+      return db.transaction(async tx => {
+        const [branch] = await tx.select({ branchId: branches.branchId })
+          .from(branches)
+          .where(and(
+            eq(branches.status, 1),
+            eq(branches.isDefault, 1),
+            isNull(branches.deletedAt),
+          ))
+          .limit(1)
+          .for("update");
+        if (!branch) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Set up an active default branch before opening a fiscal year." });
+        }
+
+        const [overlap] = await tx.select({ fiscalYearId: fiscalYears.fiscalYearId })
+          .from(fiscalYears)
+          .where(and(
+            eq(fiscalYears.branchId, branch.branchId),
+            lte(fiscalYears.startDate, input.endDate),
+            gte(fiscalYears.endDate, input.startDate),
+          ))
+          .limit(1);
+        if (overlap) {
+          throw new TRPCError({ code: "CONFLICT", message: "This fiscal year overlaps an existing fiscal year for the default branch." });
+        }
+
+        const [yearResult] = await tx.insert(fiscalYears).values({
+          branchId: branch.branchId,
+          yearName,
+          startDate: input.startDate,
+          endDate: input.endDate,
+          status: "OPEN",
+        });
+        const fiscalYearId = Number((yearResult as { insertId?: number }).insertId);
+        if (!Number.isSafeInteger(fiscalYearId) || fiscalYearId <= 0) {
+          throw new Error("Fiscal year creation did not return a valid identifier.");
+        }
+
+        await tx.insert(accountingPeriods).values(periods.map(period => ({
+          fiscalYearId,
+          periodName: period.periodName,
+          startDate: period.startDate,
+          endDate: period.endDate,
+          periodStatus: "OPEN" as const,
+        })));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "CREATED",
+          moduleName: "administration",
+          recordType: "fiscal_year",
+          recordId: String(fiscalYearId),
+          newValues: {
+            yearName,
+            startDate: input.startDate,
+            endDate: input.endDate,
+            periodCount: periods.length,
+          },
+        });
+
+        return { fiscalYearId, yearName, periodsCreated: periods.length };
+      });
     }),
   }),
 });

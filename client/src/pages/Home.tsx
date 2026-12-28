@@ -40,6 +40,7 @@ const money = (value: string | number | null | undefined) => new Intl.NumberForm
 const dateText = (value: string | Date | null | undefined) => value
   ? new Date(value).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })
   : "—";
+const fiscalDateText = (value: string) => value.split("-").reverse().join("-");
 const localDateInput = () => {
   const date = new Date();
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
@@ -100,6 +101,8 @@ export default function Home() {
   const [paymentAccountId, setPaymentAccountId] = useState("");
   const [paymentMethodId, setPaymentMethodId] = useState("");
   const [paymentReference, setPaymentReference] = useState("");
+  const [fiscalYearStart, setFiscalYearStart] = useState("");
+  const [fiscalYearEnd, setFiscalYearEnd] = useState("");
   const administration = trpc.erp.administration.overview.useQuery(undefined, {
     enabled: signedIn && me.data?.role === "admin" && active === "administration",
   });
@@ -213,6 +216,20 @@ export default function Home() {
       ]);
     },
   });
+  const fiscalYearCreate = trpc.erp.administration.createFiscalYear.useMutation({
+    onSuccess: async result => {
+      toast.success(`${result.yearName} opened with ${result.periodsCreated} monthly accounting periods`);
+      setFiscalYearStart("");
+      setFiscalYearEnd("");
+      await Promise.all([
+        utils.erp.administration.overview.invalidate(),
+        utils.erp.sales.finalizationOptions.invalidate(),
+        utils.erp.purchases.finalizationOptions.invalidate(),
+        utils.erp.accounting.postingOptions.invalidate(),
+      ]);
+    },
+    onError: error => toast.error(error.message),
+  });
 
   useEffect(() => { setMobileNav(false); setSearch(""); }, [location]);
   const lowStock = useMemo(
@@ -322,6 +339,10 @@ export default function Home() {
     } else {
       purchaseFinalize.mutate({ purchaseId: finalizingDocument.id, purchaseDate: finalizationDate });
     }
+  };
+  const submitFiscalYear = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    fiscalYearCreate.mutate({ startDate: fiscalYearStart, endDate: fiscalYearEnd });
   };
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -657,7 +678,28 @@ export default function Home() {
             <section className="panel module-panel">
               {me.data?.role !== "admin"
                 ? <div className="table-empty"><b>Administrator access required</b><small>Your account does not have permission to view system configuration.</small></div>
-                : <><PanelTitle title="Branches" subtitle={`Signed in as ${administration.data?.user.name || administration.data?.user.email || "administrator"}`} />
+                : <>
+                  <PanelTitle title="Fiscal years" subtitle="Open monthly accounting periods for posting financial transactions." />
+                  <DataTable headers={["FISCAL YEAR", "START DATE", "END DATE", "STATUS"]} empty="No fiscal years configured.">
+                    {(administration.data?.fiscalYears ?? []).map(year => <tr key={year.fiscalYearId}>
+                      <td className="strong-cell">{year.yearName}</td>
+                      <td>{fiscalDateText(year.startDate)}</td>
+                      <td>{fiscalDateText(year.endDate)}</td>
+                      <td><StatusBadge status={year.status} /></td>
+                    </tr>)}
+                  </DataTable>
+                  <form className="record-form p-5" onSubmit={submitFiscalYear}>
+                    <p className="text-sm text-slate-600">Opening a fiscal year creates one open accounting period per calendar month; the first and last periods follow the dates you enter.</p>
+                    <div className="form-two">
+                      <label>Fiscal year start<input type="date" value={fiscalYearStart} onChange={event => setFiscalYearStart(event.target.value)} required /></label>
+                      <label>Fiscal year end<input type="date" value={fiscalYearEnd} onChange={event => setFiscalYearEnd(event.target.value)} required /></label>
+                    </div>
+                    {fiscalYearCreate.error && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">{fiscalYearCreate.error.message}</p>}
+                    <button type="submit" className="button button-primary w-full sm:w-auto" disabled={fiscalYearCreate.isPending}>
+                      {fiscalYearCreate.isPending ? "Opening fiscal year…" : "Open fiscal year"}<ArrowRight size={15} />
+                    </button>
+                  </form>
+                  <PanelTitle title="Branches" subtitle={`Signed in as ${administration.data?.user.name || administration.data?.user.email || "administrator"}`} />
                   <DataTable headers={["CODE", "BRANCH", "STATUS", "DEFAULT"]} empty="No branches configured.">
                     {(administration.data?.branches ?? []).map(row => <tr key={row.id}><td className="strong-cell">{row.code}</td><td>{row.name}</td><td><StatusBadge status={row.status ? "Active" : "Inactive"} /></td><td>{row.isDefault ? "Yes" : "No"}</td></tr>)}
                   </DataTable>

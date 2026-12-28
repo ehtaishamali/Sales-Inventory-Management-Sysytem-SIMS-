@@ -1373,6 +1373,7 @@ export const users = mysqlTable("users", {
 	authPasswordHash: varchar("auth_password_hash", { length: 255 }),
 	failedLoginAttempts: int("failed_login_attempts").default(0).notNull(),
 	lockedUntil: datetime("locked_until", { mode: 'date'}),
+	isActive: tinyint("is_active").default(1).notNull(),
 	createdAt: timestamp({ mode: 'date' }).default(sql`(now())`).notNull(),
 	updatedAt: timestamp({ mode: 'date' }).default(sql`(now())`).onUpdateNow().notNull(),
 	lastSignedIn: timestamp({ mode: 'date' }).default(sql`(now())`).notNull(),
@@ -1380,7 +1381,7 @@ export const users = mysqlTable("users", {
 (table) => [
 	primaryKey({ columns: [table.id], name: "users_id"}),
 	unique("users_openId_unique").on(table.openId),
-	index("idx_users_email_auth").on(table.email),
+	unique("uq_users_email").on(table.email),
 ]);
 
 export const warehouses = mysqlTable("warehouses", {

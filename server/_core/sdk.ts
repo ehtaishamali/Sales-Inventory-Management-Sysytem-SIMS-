@@ -559,6 +559,9 @@ export class SDKServer {
     if (!user) {
       throw ForbiddenError("User not found");
     }
+    if (!user.isActive) {
+      throw ForbiddenError("Inactive user account");
+    }
 
     let state = this.teamRoles.get(sessionUserId);
     if (state?.inFlight) {
@@ -615,7 +618,7 @@ export class SDKServer {
 const CRON_OPEN_ID_PREFIX = "cron_";
 
 /** Result of `sdk.authenticateRequest`. Cron callbacks set `isCron=true` and `taskUid`; see `the Webdev skill references/scheduled-work.md`. */
-export type AuthenticatedUser = Omit<User, "authPasswordHash" | "failedLoginAttempts" | "lockedUntil"> & {
+export type AuthenticatedUser = Omit<User, "authPasswordHash" | "failedLoginAttempts" | "lockedUntil" | "isActive"> & {
   taskUid?: string;
   isCron?: boolean;
 };

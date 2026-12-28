@@ -31,7 +31,7 @@ const descriptions: Record<ModuleKey, { title: string; subtitle: string; singula
   "day-book": { title: "Day Book", subtitle: "Posted cash and bank journal activity.", singular: "entry" },
   expenses: { title: "Expenses", subtitle: "Expense submissions and approval status.", singular: "expense" },
   accounting: { title: "Accounting", subtitle: "Posted journals and trial balance.", singular: "journal" },
-  administration: { title: "Administration", subtitle: "Branch configuration and access roles.", singular: "setting" },
+  administration: { title: "Administration", subtitle: "User access, branches, and accounting periods.", singular: "setting" },
 };
 
 const money = (value: string | number | null | undefined) => new Intl.NumberFormat("en-US", {
@@ -103,7 +103,21 @@ export default function Home() {
   const [paymentReference, setPaymentReference] = useState("");
   const [fiscalYearStart, setFiscalYearStart] = useState("");
   const [fiscalYearEnd, setFiscalYearEnd] = useState("");
+  const [managedUserName, setManagedUserName] = useState("");
+  const [managedUserEmail, setManagedUserEmail] = useState("");
+  const [managedUserPassword, setManagedUserPassword] = useState("");
+  const [managedUserRoleId, setManagedUserRoleId] = useState("");
+  const [managedUserBranchId, setManagedUserBranchId] = useState("");
+  const [editingUserAccess, setEditingUserAccess] = useState<{
+    userId: number;
+    email: string;
+    roleId: string;
+    branchId: string;
+  } | null>(null);
   const administration = trpc.erp.administration.overview.useQuery(undefined, {
+    enabled: signedIn && me.data?.role === "admin" && active === "administration",
+  });
+  const administrationUsers = trpc.erp.administration.users.useQuery(undefined, {
     enabled: signedIn && me.data?.role === "admin" && active === "administration",
   });
 
@@ -230,8 +244,43 @@ export default function Home() {
     },
     onError: error => toast.error(error.message),
   });
+  const managedUserCreate = trpc.erp.administration.createUser.useMutation({
+    onSuccess: async result => {
+      toast.success(`User account created for ${result.email}`);
+      setManagedUserName("");
+      setManagedUserEmail("");
+      setManagedUserPassword("");
+      await Promise.all([
+        utils.erp.administration.overview.invalidate(),
+        utils.erp.administration.users.invalidate(),
+      ]);
+    },
+    onError: error => toast.error(error.message),
+  });
+  const managedUserAccessUpdate = trpc.erp.administration.updateUserAccess.useMutation({
+    onSuccess: async () => {
+      toast.success("User role and branch access updated");
+      setEditingUserAccess(null);
+      await utils.erp.administration.users.invalidate();
+    },
+    onError: error => toast.error(error.message),
+  });
+  const managedUserStatusUpdate = trpc.erp.administration.setUserActive.useMutation({
+    onSuccess: async result => {
+      toast.success(result.changed ? "User account status updated" : "User account status was already current");
+      await utils.erp.administration.users.invalidate();
+    },
+    onError: error => toast.error(error.message),
+  });
 
   useEffect(() => { setMobileNav(false); setSearch(""); }, [location]);
+  useEffect(() => {
+    if (!administration.data) return;
+    setManagedUserRoleId(current => current || String(administration.data.roles.find(role => role.status && !role.deletedAt)?.roleId ?? ""));
+    setManagedUserBranchId(current => current || String(administration.data.branches.find(branch => branch.status && branch.isDefault)?.id
+      ?? administration.data.branches.find(branch => branch.status)?.id
+      ?? ""));
+  }, [administration.data]);
   const lowStock = useMemo(
     () => (inventory.data ?? []).filter(product => Number(product.quantityOnHand) <= Number(product.minimumStock)).slice(0, 5),
     [inventory.data],
@@ -265,7 +314,7 @@ export default function Home() {
           : active === "expenses" ? expenses.isLoading
             : active === "day-book" ? dayBook.isLoading
               : active === "accounting" ? journals.isLoading || trialBalance.isLoading
-                : active === "administration" ? administration.isLoading
+                : active === "administration" ? administration.isLoading || administrationUsers.isLoading
                   : summary.isLoading;
   const currentError = active === "inventory" ? inventory.error
     : active === "sales" ? sales.error
@@ -274,7 +323,7 @@ export default function Home() {
           : active === "expenses" ? expenses.error
             : active === "day-book" ? dayBook.error
               : active === "accounting" ? journals.error ?? trialBalance.error
-                : active === "administration" ? administration.error
+                : active === "administration" ? administration.error ?? administrationUsers.error
                   : summary.error;
 
   const submitJournal = (event: FormEvent<HTMLFormElement>) => {
@@ -343,6 +392,26 @@ export default function Home() {
   const submitFiscalYear = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     fiscalYearCreate.mutate({ startDate: fiscalYearStart, endDate: fiscalYearEnd });
+  };
+  const submitManagedUser = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!managedUserRoleId || !managedUserBranchId) return;
+    managedUserCreate.mutate({
+      name: managedUserName.trim(),
+      email: managedUserEmail.trim(),
+      password: managedUserPassword,
+      roleId: Number(managedUserRoleId),
+      branchId: Number(managedUserBranchId),
+    });
+  };
+  const submitUserAccess = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editingUserAccess?.roleId || !editingUserAccess.branchId) return;
+    managedUserAccessUpdate.mutate({
+      userId: editingUserAccess.userId,
+      roleId: Number(editingUserAccess.roleId),
+      branchId: Number(editingUserAccess.branchId),
+    });
   };
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -705,6 +774,80 @@ export default function Home() {
                   </DataTable>
                   <PanelTitle title="Access roles" subtitle="Configured role names" />
                   <div className="role-list">{(administration.data?.roles ?? []).map(role => <span className="status-badge" key={role.roleId}>{role.roleName}</span>)}</div>
+                  <PanelTitle title="Users and access" subtitle="Public registration is disabled. New accounts are created by an administrator." />
+                  <form className="record-form p-5" onSubmit={submitManagedUser}>
+                    <p className="text-sm text-slate-600">Set an initial password of at least 12 characters and share it with the user through a secure channel. Passwords are never shown again or written to audit logs.</p>
+                    <label>Full name<input value={managedUserName} onChange={event => setManagedUserName(event.target.value)} maxLength={200} required /></label>
+                    <label>Email address<input type="email" autoComplete="off" value={managedUserEmail} onChange={event => setManagedUserEmail(event.target.value)} maxLength={320} required /></label>
+                    <label>Initial password<input type="password" autoComplete="new-password" value={managedUserPassword} onChange={event => setManagedUserPassword(event.target.value)} minLength={12} maxLength={256} required /></label>
+                    <div className="form-two">
+                      <label>SIMS role<select value={managedUserRoleId} onChange={event => setManagedUserRoleId(event.target.value)} required>
+                        <option value="" disabled>Choose a role</option>
+                        {(administration.data?.roles ?? []).filter(role => role.status && !role.deletedAt).map(role => <option value={role.roleId} key={role.roleId}>{role.roleName}</option>)}
+                      </select></label>
+                      <label>Branch<select value={managedUserBranchId} onChange={event => setManagedUserBranchId(event.target.value)} required>
+                        <option value="" disabled>Choose a branch</option>
+                        {(administration.data?.branches ?? []).filter(branch => branch.status).map(branch => <option value={branch.id} key={branch.id}>{branch.name}</option>)}
+                      </select></label>
+                    </div>
+                    <button type="submit" className="button button-primary w-full sm:w-auto" disabled={managedUserCreate.isPending || !managedUserRoleId || !managedUserBranchId}>
+                      {managedUserCreate.isPending ? "Creating account…" : "Create user account"}<ArrowRight size={15} />
+                    </button>
+                  </form>
+                  <DataTable headers={["USER", "EMAIL", "SIGN-IN", "SIMS ROLE / BRANCH", "STATUS", "LAST SIGN-IN", "ACTIONS"]} empty="No user accounts found.">
+                    {(administrationUsers.data ?? []).map(user => <tr key={user.id}>
+                      <td className="strong-cell">{user.name || "Unnamed user"}</td>
+                      <td>{user.email || "—"}</td>
+                      <td>{user.loginMethod || "—"}</td>
+                      <td>{user.role === "admin"
+                        ? "Full application administrator"
+                        : user.assignments.length
+                          ? user.assignments.map(assignment => `${assignment.roleName} · ${assignment.branchName || "All branches"}`).join(", ")
+                          : "No role assigned"}</td>
+                      <td><StatusBadge status={user.isActive ? "Active" : "Inactive"} /></td>
+                      <td>{dateText(user.lastSignedIn)}</td>
+                      <td><div className="flex flex-wrap gap-2">
+                        {user.role === "admin"
+                          ? <span className="text-xs text-slate-500">Managed outside this screen</span>
+                          : <>
+                            <button type="button" className="button button-secondary" onClick={() => setEditingUserAccess({
+                              userId: user.id,
+                              email: user.email || "",
+                              roleId: String(user.assignments[0]?.roleId ?? ""),
+                              branchId: String(user.assignments[0]?.branchId ?? ""),
+                            })}>Change access</button>
+                            <button type="button" className="button button-secondary" disabled={managedUserStatusUpdate.isPending} onClick={() => managedUserStatusUpdate.mutate({
+                              userId: user.id,
+                              isActive: !user.isActive,
+                            })}>{user.isActive ? "Deactivate" : "Reactivate"}</button>
+                          </>}
+                      </div></td>
+                    </tr>)}
+                  </DataTable>
+                  {editingUserAccess && <div className="modal-backdrop" onMouseDown={event => {
+                    if (event.target === event.currentTarget && !managedUserAccessUpdate.isPending) setEditingUserAccess(null);
+                  }}>
+                    <section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="edit-user-access-title">
+                      <div className="modal-header"><div><div className="eyebrow">USER ACCESS</div><h2 id="edit-user-access-title">Change role and branch</h2><p>{editingUserAccess.email}</p></div>
+                        <button className="icon-button" onClick={() => setEditingUserAccess(null)} aria-label="Close user access dialog" disabled={managedUserAccessUpdate.isPending}><X size={18} /></button>
+                      </div>
+                      <form className="record-form" onSubmit={submitUserAccess}>
+                        <label>SIMS role<select value={editingUserAccess.roleId} onChange={event => setEditingUserAccess({ ...editingUserAccess, roleId: event.target.value })} required>
+                          <option value="" disabled>Choose a role</option>
+                          {(administration.data?.roles ?? []).filter(role => role.status && !role.deletedAt).map(role => <option value={role.roleId} key={role.roleId}>{role.roleName}</option>)}
+                        </select></label>
+                        <label>Branch<select value={editingUserAccess.branchId} onChange={event => setEditingUserAccess({ ...editingUserAccess, branchId: event.target.value })} required>
+                          <option value="" disabled>Choose a branch</option>
+                          {(administration.data?.branches ?? []).filter(branch => branch.status).map(branch => <option value={branch.id} key={branch.id}>{branch.name}</option>)}
+                        </select></label>
+                        <p className="text-sm text-slate-600">Saving replaces this account’s current SIMS role/branch assignments with the selection above.</p>
+                        <div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setEditingUserAccess(null)} disabled={managedUserAccessUpdate.isPending}>Cancel</button>
+                          <button type="submit" className="button button-primary" disabled={managedUserAccessUpdate.isPending || !editingUserAccess.roleId || !editingUserAccess.branchId}>
+                            {managedUserAccessUpdate.isPending ? "Saving access…" : "Save access"}
+                          </button></div>
+                      </form>
+                    </section>
+                  </div>}
                 </>}
             </section>
           )}

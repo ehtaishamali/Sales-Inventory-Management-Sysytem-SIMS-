@@ -18,14 +18,14 @@ vi.mock("./db", () => ({
   },
   upsertUser: async (input: any) => {
     await mocks.upsert(input);
-    const previous = mocks.records.get(input.openId) ?? { id: 1, role: "user", teamRole: null };
+    const previous = mocks.records.get(input.openId) ?? { id: 1, role: "user", teamRole: null, isActive: 1 };
     mocks.records.set(input.openId, { ...previous, ...input });
   },
   createUserIfAbsent: async (input: any) => {
     await mocks.upsert(input);
     if (mocks.records.has(input.openId)) return { inserted: false };
     mocks.records.set(input.openId, {
-      id: 1, role: "user", createdAt: new Date(), updatedAt: new Date(),
+      id: 1, role: "user", isActive: 1, createdAt: new Date(), updatedAt: new Date(),
       ...input,
     });
     return { inserted: true };
@@ -46,7 +46,7 @@ const TTL = 5 * 60_000;
 const MAX_STALE = 30 * 60_000;
 const user = (id = "team-user", role: string | null = "admin") => ({
   id: 1, openId: id, name: "User", email: null, loginMethod: null,
-  role: "user", teamRole: role, createdAt: new Date(), updatedAt: new Date(), lastSignedIn: new Date(),
+  role: "user", teamRole: role, isActive: 1, createdAt: new Date(), updatedAt: new Date(), lastSignedIn: new Date(),
 });
 const info = (role: string | null = "member", id = "team-user") => ({ openId: id, name: "User", projectId: "project-test", teamRole: role });
 const request = async (id = "team-user", bearer = false): Promise<Request> => {

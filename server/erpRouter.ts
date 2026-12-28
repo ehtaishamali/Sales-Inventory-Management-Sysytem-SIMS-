@@ -38,11 +38,14 @@ import {
   stockTransfers,
   supplierProfiles,
   units,
+  userRoles,
+  users,
   warehouses,
 } from "../drizzle/schema";
 import { getDb } from "./db";
 import { adminProcedure, router } from "./_core/trpc";
 import { erpProcedure } from "./_core/erpAuthorization";
+import { hashPassword } from "./_core/passwords";
 
 const productInput = z.object({
   sku: z.string().trim().min(1).max(100),
@@ -175,6 +178,26 @@ const fiscalYearInput = z.object({
   path: ["endDate"],
   message: "Fiscal year end date must be on or after its start date.",
 });
+const managedUserInput = z.object({
+  name: z.string().trim().min(1).max(200),
+  email: z.string().trim().email().max(320),
+  password: z.string().min(12).max(256),
+  roleId: z.number().int().positive(),
+  branchId: z.number().int().positive(),
+});
+
+function isDuplicateUserEmailError(error: unknown) {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const candidate = current as { code?: unknown; message?: unknown; sqlMessage?: unknown; cause?: unknown };
+    const message = typeof candidate.sqlMessage === "string"
+      ? candidate.sqlMessage
+      : typeof candidate.message === "string" ? candidate.message : "";
+    if (candidate.code === "ER_DUP_ENTRY" && message.includes("uq_users_email")) return true;
+    current = candidate.cause;
+  }
+  return false;
+}
 
 function buildMonthlyPeriods(startDate: string, endDate: string) {
   const monthNames = [
@@ -2560,6 +2583,216 @@ export const erpRouter = router({
         }).from(fiscalYears).orderBy(desc(fiscalYears.startDate)),
       ]);
       return { user: ctx.user, branches: branchRows, roles: roleRows, fiscalYears: fiscalYearRows };
+    }),
+    users: adminProcedure.query(async () => {
+      const db = await requiredDb();
+      const [userRows, assignmentRows] = await Promise.all([
+        db.select({
+          id: users.id,
+          name: users.name,
+          email: users.email,
+          loginMethod: users.loginMethod,
+          role: users.role,
+          isActive: users.isActive,
+          createdAt: users.createdAt,
+          lastSignedIn: users.lastSignedIn,
+        }).from(users).orderBy(asc(users.name), asc(users.email)),
+        db.select({
+          userId: userRoles.userId,
+          roleId: roles.roleId,
+          roleName: roles.roleName,
+          branchId: userRoles.branchId,
+          branchName: branches.branchName,
+        }).from(userRoles)
+          .innerJoin(roles, eq(userRoles.roleId, roles.roleId))
+          .leftJoin(branches, eq(userRoles.branchId, branches.branchId))
+          .orderBy(asc(userRoles.userId), asc(roles.roleName)),
+      ]);
+      const assignmentsByUser = new Map<number, typeof assignmentRows>();
+      for (const assignment of assignmentRows) {
+        const assignments = assignmentsByUser.get(assignment.userId) ?? [];
+        assignments.push(assignment);
+        assignmentsByUser.set(assignment.userId, assignments);
+      }
+      return userRows.map(user => ({
+        ...user,
+        assignments: assignmentsByUser.get(user.id) ?? [],
+      }));
+    }),
+    createUser: adminProcedure.input(managedUserInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const email = input.email.toLowerCase();
+      const passwordHash = await hashPassword(input.password);
+
+      try {
+        return await db.transaction(async tx => {
+          const [role] = await tx.select({ roleId: roles.roleId, roleName: roles.roleName })
+            .from(roles)
+            .where(and(eq(roles.roleId, input.roleId), eq(roles.status, 1), isNull(roles.deletedAt)))
+            .limit(1);
+          if (!role) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an active SIMS role." });
+          }
+          const [branch] = await tx.select({ branchId: branches.branchId, branchName: branches.branchName })
+            .from(branches)
+            .where(and(
+              eq(branches.branchId, input.branchId),
+              eq(branches.status, 1),
+              isNull(branches.deletedAt),
+            ))
+            .limit(1);
+          if (!branch) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an active branch." });
+          }
+
+          const openId = `local_${randomUUID().replaceAll("-", "")}`;
+          const [result] = await tx.insert(users).values({
+            openId,
+            name: input.name,
+            email,
+            loginMethod: "local",
+            role: "user",
+            authPasswordHash: passwordHash,
+            failedLoginAttempts: 0,
+            lockedUntil: null,
+            isActive: 1,
+          });
+          const userId = Number((result as { insertId?: number }).insertId);
+          if (!Number.isSafeInteger(userId) || userId <= 0) {
+            throw new Error("User registration did not return a valid identifier.");
+          }
+
+          await tx.insert(userRoles).values({
+            userId,
+            roleId: role.roleId,
+            branchId: branch.branchId,
+          });
+          await tx.insert(auditLogs).values({
+            userId: ctx.user.id,
+            branchId: branch.branchId,
+            action: "CREATED",
+            moduleName: "administration",
+            recordType: "user",
+            recordId: String(userId),
+            newValues: {
+              name: input.name,
+              email,
+              loginMethod: "local",
+              roleName: role.roleName,
+              branchName: branch.branchName,
+            },
+          });
+
+          return { id: userId, email };
+        });
+      } catch (error) {
+        if (isDuplicateUserEmailError(error)) {
+          throw new TRPCError({ code: "CONFLICT", message: "An account already uses this email address." });
+        }
+        throw error;
+      }
+    }),
+    updateUserAccess: adminProcedure.input(z.object({
+      userId: z.number().int().positive(),
+      roleId: z.number().int().positive(),
+      branchId: z.number().int().positive(),
+    })).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      return db.transaction(async tx => {
+        const [target] = await tx.select({
+          id: users.id,
+          role: users.role,
+          email: users.email,
+        }).from(users).where(eq(users.id, input.userId)).limit(1).for("update");
+        if (!target) throw new TRPCError({ code: "NOT_FOUND", message: "User account was not found." });
+        if (target.role === "admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Full administrator access is managed outside user management." });
+        }
+
+        const [role] = await tx.select({ roleId: roles.roleId, roleName: roles.roleName })
+          .from(roles)
+          .where(and(eq(roles.roleId, input.roleId), eq(roles.status, 1), isNull(roles.deletedAt)))
+          .limit(1);
+        if (!role) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an active SIMS role." });
+        const [branch] = await tx.select({ branchId: branches.branchId, branchName: branches.branchName })
+          .from(branches)
+          .where(and(
+            eq(branches.branchId, input.branchId),
+            eq(branches.status, 1),
+            isNull(branches.deletedAt),
+          ))
+          .limit(1);
+        if (!branch) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose an active branch." });
+
+        const oldAssignments = await tx.select({
+          roleId: userRoles.roleId,
+          roleName: roles.roleName,
+          branchId: userRoles.branchId,
+        }).from(userRoles)
+          .innerJoin(roles, eq(userRoles.roleId, roles.roleId))
+          .where(eq(userRoles.userId, target.id));
+
+        await tx.delete(userRoles).where(eq(userRoles.userId, target.id));
+        await tx.insert(userRoles).values({
+          userId: target.id,
+          roleId: role.roleId,
+          branchId: branch.branchId,
+        });
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "UPDATED",
+          moduleName: "administration",
+          recordType: "user",
+          recordId: String(target.id),
+          oldValues: { assignments: oldAssignments },
+          newValues: {
+            email: target.email,
+            assignments: [{ roleId: role.roleId, roleName: role.roleName, branchId: branch.branchId, branchName: branch.branchName }],
+          },
+        });
+        return { success: true as const };
+      });
+    }),
+    setUserActive: adminProcedure.input(z.object({
+      userId: z.number().int().positive(),
+      isActive: z.boolean(),
+    })).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      return db.transaction(async tx => {
+        const [target] = await tx.select({
+          id: users.id,
+          email: users.email,
+          role: users.role,
+          isActive: users.isActive,
+        }).from(users).where(eq(users.id, input.userId)).limit(1).for("update");
+        if (!target) throw new TRPCError({ code: "NOT_FOUND", message: "User account was not found." });
+        if (target.role === "admin") {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Full administrator access is managed outside user management." });
+        }
+        if (target.id === ctx.user.id && !input.isActive) {
+          throw new TRPCError({ code: "CONFLICT", message: "You cannot deactivate your own account." });
+        }
+        if (Number(target.isActive) === Number(input.isActive)) {
+          return { success: true as const, changed: false as const };
+        }
+
+        await tx.update(users).set({
+          isActive: input.isActive ? 1 : 0,
+          failedLoginAttempts: 0,
+          lockedUntil: null,
+        }).where(eq(users.id, target.id));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          action: input.isActive ? "ACTIVATED" : "DEACTIVATED",
+          moduleName: "administration",
+          recordType: "user",
+          recordId: String(target.id),
+          oldValues: { email: target.email, isActive: Number(target.isActive) },
+          newValues: { email: target.email, isActive: input.isActive },
+        });
+        return { success: true as const, changed: true as const };
+      });
     }),
     createFiscalYear: adminProcedure.input(fiscalYearInput).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();

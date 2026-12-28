@@ -55,6 +55,10 @@ export const appRouter = router({
         }
 
         const user = matchingUsers[0]!;
+        if (!user.isActive) {
+          await verifyPassword(input.password, await DUMMY_PASSWORD_HASH);
+          return null;
+        }
         if (user.lockedUntil && user.lockedUntil.getTime() > now.getTime()) {
           await verifyPassword(input.password, user.authPasswordHash ?? await DUMMY_PASSWORD_HASH);
           return null;

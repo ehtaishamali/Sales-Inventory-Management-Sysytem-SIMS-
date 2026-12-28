@@ -78,6 +78,13 @@
       "when": 1798459000000,
       "tag": "0010_t006_t007_finalization_permissions",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "5",
+      "when": 1798465626375,
+      "tag": "0011_user_management",
+      "breakpoints": true
     }
   ]
 }

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
   branches,
+  accountingPeriods,
   auditLogs,
   chartOfAccounts,
   contacts,
@@ -98,6 +99,65 @@ const stockAdjustmentInput = z.object({
     keys.add(key);
   });
 });
+
+const JOURNAL_MONEY_PATTERN = /^(?:0|[1-9]\d{0,12})(?:\.\d{1,2})?$/;
+const journalMoney = z.string().regex(JOURNAL_MONEY_PATTERN, "Enter a non-negative amount with up to 2 decimal places.");
+const journalLineInput = z.object({
+  accountId: z.number().int().positive(),
+  contactId: z.number().int().positive().optional(),
+  debit: journalMoney,
+  credit: journalMoney,
+  description: z.string().trim().max(255).optional(),
+});
+const journalPostingInput = z.object({
+  journalDate: z.string().date(),
+  description: z.string().trim().min(1).max(255),
+  lines: z.array(journalLineInput).min(2).max(100),
+}).superRefine((input, ctx) => {
+  let debitTotal = 0n;
+  let creditTotal = 0n;
+  input.lines.forEach((line, index) => {
+    const debit = moneyToCents(line.debit);
+    const credit = moneyToCents(line.credit);
+    if ((debit === 0n) === (credit === 0n)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["lines", index],
+        message: "Each journal line must contain a positive debit or credit, but not both.",
+      });
+    }
+    debitTotal += debit;
+    creditTotal += credit;
+  });
+  if (debitTotal === 0n || debitTotal !== creditTotal) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["lines"],
+      message: "Journal debit and credit totals must be equal and greater than zero.",
+    });
+  }
+});
+const journalReversalInput = z.object({
+  journalId: z.number().int().positive(),
+  journalDate: z.string().date(),
+  description: z.string().trim().min(1).max(255),
+});
+
+function moneyToCents(value: string) {
+  if (!JOURNAL_MONEY_PATTERN.test(value)) return 0n;
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+}
+
+function centsToMoney(value: bigint) {
+  const whole = value / 100n;
+  const fraction = String(value % 100n).padStart(2, "0");
+  return `${whole}.${fraction}`;
+}
+
+function normalizeJournalMoney(value: string) {
+  return centsToMoney(moneyToCents(value));
+}
 
 const positiveStockQuantity = z.string().regex(/^(?=.*[1-9])\d{1,12}(?:\.\d{1,3})?$/, "Enter a positive quantity with up to 3 decimal places.");
 
@@ -1307,6 +1367,196 @@ export const erpRouter = router({
   }),
 
   accounting: router({
+    postJournal: erpProcedure("accounting", "post").input(journalPostingInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const journalNumber = reference("JRN");
+
+      return db.transaction(async tx => {
+        const fiscalYearRows = await tx.select().from(fiscalYears).where(and(
+          eq(fiscalYears.branchId, branch.branchId),
+          eq(fiscalYears.status, "OPEN"),
+          lte(fiscalYears.startDate, input.journalDate),
+          gte(fiscalYears.endDate, input.journalDate),
+        )).for("update");
+        if (fiscalYearRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The journal date must fall within exactly one open fiscal year." });
+        }
+        const fiscalYear = fiscalYearRows[0];
+        const periodRows = await tx.select().from(accountingPeriods).where(and(
+          eq(accountingPeriods.fiscalYearId, fiscalYear.fiscalYearId),
+          eq(accountingPeriods.periodStatus, "OPEN"),
+          lte(accountingPeriods.startDate, input.journalDate),
+          gte(accountingPeriods.endDate, input.journalDate),
+        )).for("update");
+        if (periodRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The journal date must fall within exactly one open accounting period." });
+        }
+        const accountIds = [...new Set(input.lines.map(line => line.accountId))];
+        const accountRows = await tx.select({ accountId: chartOfAccounts.accountId }).from(chartOfAccounts)
+          .where(and(
+            inArray(chartOfAccounts.accountId, accountIds),
+            eq(chartOfAccounts.status, 1),
+            isNull(chartOfAccounts.deletedAt),
+            or(isNull(chartOfAccounts.branchId), eq(chartOfAccounts.branchId, branch.branchId)),
+          )).for("update");
+        if (accountRows.length !== accountIds.length) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "One or more journal accounts are unavailable in the active branch." });
+        }
+        const contactIds = [...new Set(input.lines.flatMap(line => line.contactId === undefined ? [] : [line.contactId]))];
+        if (contactIds.length) {
+          const contactRows = await tx.select({ contactId: contacts.contactId }).from(contacts)
+            .where(and(
+              inArray(contacts.contactId, contactIds),
+              eq(contacts.branchId, branch.branchId),
+              eq(contacts.status, 1),
+              isNull(contacts.deletedAt),
+            )).for("update");
+          if (contactRows.length !== contactIds.length) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: "One or more journal contacts are unavailable in the active branch." });
+          }
+        }
+
+        const [journalResult] = await tx.insert(journalEntries).values({
+          branchId: branch.branchId,
+          fiscalYearId: fiscalYear.fiscalYearId,
+          accountingPeriodId: periodRows[0].periodId,
+          journalNumber,
+          journalDate: input.journalDate,
+          sourceType: "MANUAL",
+          description: input.description,
+          postingStatus: "DRAFT",
+          createdBy: ctx.user.id,
+        });
+        const journalId = Number((journalResult as { insertId?: number }).insertId);
+        await tx.insert(journalLines).values(input.lines.map(line => ({
+          journalId,
+          accountId: line.accountId,
+          contactId: line.contactId ?? null,
+          debit: normalizeJournalMoney(line.debit),
+          credit: normalizeJournalMoney(line.credit),
+          description: line.description || null,
+        })));
+        const postedAt = new Date().toISOString().slice(0, 19).replace("T", " ");
+        await tx.update(journalEntries).set({ postingStatus: "POSTED", postedAt })
+          .where(and(eq(journalEntries.journalId, journalId), eq(journalEntries.postingStatus, "DRAFT")));
+        const total = centsToMoney(input.lines.reduce((sum, line) => sum + moneyToCents(line.debit), 0n));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "POSTED",
+          moduleName: "accounting",
+          recordType: "journal_entry",
+          recordId: String(journalId),
+          newValues: { journalNumber, journalDate: input.journalDate, debitTotal: total, creditTotal: total },
+        });
+        return { journalId, journalNumber, status: "POSTED" as const };
+      });
+    }),
+    reverseJournal: erpProcedure("accounting", "post").input(journalReversalInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const reversalNumber = reference("JRN");
+
+      return db.transaction(async tx => {
+        const [original] = await tx.select().from(journalEntries).where(and(
+          eq(journalEntries.journalId, input.journalId),
+          eq(journalEntries.branchId, branch.branchId),
+        )).for("update").limit(1);
+        if (!original) throw new TRPCError({ code: "NOT_FOUND", message: "Journal entry not found in the active branch." });
+        if (original.postingStatus !== "POSTED") {
+          throw new TRPCError({ code: "CONFLICT", message: "Only a posted journal can be reversed, and it can be reversed only once." });
+        }
+
+        const fiscalYearRows = await tx.select().from(fiscalYears).where(and(
+          eq(fiscalYears.branchId, branch.branchId),
+          eq(fiscalYears.status, "OPEN"),
+          lte(fiscalYears.startDate, input.journalDate),
+          gte(fiscalYears.endDate, input.journalDate),
+        )).for("update");
+        if (fiscalYearRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The reversal date must fall within exactly one open fiscal year." });
+        }
+        const fiscalYear = fiscalYearRows[0];
+        const periodRows = await tx.select().from(accountingPeriods).where(and(
+          eq(accountingPeriods.fiscalYearId, fiscalYear.fiscalYearId),
+          eq(accountingPeriods.periodStatus, "OPEN"),
+          lte(accountingPeriods.startDate, input.journalDate),
+          gte(accountingPeriods.endDate, input.journalDate),
+        )).for("update");
+        if (periodRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The reversal date must fall within exactly one open accounting period." });
+        }
+
+        const originalLines = await tx.select().from(journalLines)
+          .where(eq(journalLines.journalId, original.journalId))
+          .orderBy(asc(journalLines.journalLineId));
+        if (originalLines.length < 2) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The posted journal does not contain enough lines to reverse." });
+        }
+        const debitTotal = originalLines.reduce((sum, line) => sum + moneyToCents(line.debit), 0n);
+        const creditTotal = originalLines.reduce((sum, line) => sum + moneyToCents(line.credit), 0n);
+        if (debitTotal === 0n || debitTotal !== creditTotal) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The posted journal is not balanced and cannot be reversed automatically." });
+        }
+
+        const [reversalResult] = await tx.insert(journalEntries).values({
+          branchId: branch.branchId,
+          fiscalYearId: fiscalYear.fiscalYearId,
+          accountingPeriodId: periodRows[0].periodId,
+          journalNumber: reversalNumber,
+          journalDate: input.journalDate,
+          sourceType: "JOURNAL_REVERSAL",
+          sourceId: original.journalId,
+          description: input.description,
+          postingStatus: "DRAFT",
+          reversalOfJournalId: original.journalId,
+          createdBy: ctx.user.id,
+        });
+        const reversalJournalId = Number((reversalResult as { insertId?: number }).insertId);
+        await tx.insert(journalLines).values(originalLines.map(line => ({
+          journalId: reversalJournalId,
+          accountId: line.accountId,
+          contactId: line.contactId,
+          debit: line.credit,
+          credit: line.debit,
+          description: line.description,
+        })));
+        const postedAt = new Date().toISOString().slice(0, 19).replace("T", " ");
+        await tx.update(journalEntries).set({ postingStatus: "POSTED", postedAt })
+          .where(and(eq(journalEntries.journalId, reversalJournalId), eq(journalEntries.postingStatus, "DRAFT")));
+        await tx.update(journalEntries).set({ postingStatus: "REVERSED" })
+          .where(and(eq(journalEntries.journalId, original.journalId), eq(journalEntries.postingStatus, "POSTED")));
+        await tx.insert(auditLogs).values([
+          {
+            userId: ctx.user.id,
+            branchId: branch.branchId,
+            action: "REVERSED",
+            moduleName: "accounting",
+            recordType: "journal_entry",
+            recordId: String(original.journalId),
+            oldValues: { postingStatus: "POSTED" },
+            newValues: { postingStatus: "REVERSED", reversalJournalId, reversalNumber },
+          },
+          {
+            userId: ctx.user.id,
+            branchId: branch.branchId,
+            action: "POSTED",
+            moduleName: "accounting",
+            recordType: "journal_entry",
+            recordId: String(reversalJournalId),
+            newValues: {
+              reversalOfJournalId: original.journalId,
+              journalNumber: reversalNumber,
+              journalDate: input.journalDate,
+              debitTotal: centsToMoney(creditTotal),
+              creditTotal: centsToMoney(debitTotal),
+            },
+          },
+        ]);
+        return { reversalJournalId, journalNumber: reversalNumber, status: "POSTED" as const };
+      });
+    }),
     journals: erpProcedure("accounting", "view").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);

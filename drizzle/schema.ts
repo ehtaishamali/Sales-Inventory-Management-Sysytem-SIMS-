@@ -536,6 +536,7 @@ export const journalEntries = mysqlTable("journal_entries", {
 		}),
 	primaryKey({ columns: [table.journalId], name: "journal_entries_journal_id"}),
 	unique("uq_journal_number").on(table.branchId, table.journalNumber),
+	unique("uq_journal_reversal").on(table.reversalOfJournalId),
 	unique("uq_journal_source").on(table.sourceType, table.sourceId),
 
 	foreignKey({ columns: [table.branchId], foreignColumns: [branches.branchId], name: "fk_journal_entries_branch" }),

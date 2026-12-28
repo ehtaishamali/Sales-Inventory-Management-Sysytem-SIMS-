@@ -57,6 +57,13 @@
       "when": 1798035027543,
       "tag": "0007_self_hosted_auth",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "5",
+      "when": 1798448020721,
+      "tag": "0008_balanced_journal_posting",
+      "breakpoints": true
     }
   ]
 }

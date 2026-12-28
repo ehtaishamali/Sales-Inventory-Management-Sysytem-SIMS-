@@ -40,7 +40,18 @@ const money = (value: string | number | null | undefined) => new Intl.NumberForm
 const dateText = (value: string | Date | null | undefined) => value
   ? new Date(value).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })
   : "—";
+const localDateInput = () => {
+  const date = new Date();
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+};
+const moneyToMinorUnits = (value: string) => {
+  if (!/^(?:0|[1-9]\d{0,12})(?:\.\d{1,2})?$/.test(value)) return null;
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+};
 const routeToModule = (path: string): ModuleKey => modules.find(module => module.path === path)?.id ?? "dashboard";
+type JournalLineDraft = { accountId: string; debit: string; credit: string; description: string };
+const emptyJournalLine = (): JournalLineDraft => ({ accountId: "", debit: "0.00", credit: "0.00", description: "" });
 
 export default function Home() {
   const [location, setLocation] = useLocation();
@@ -68,6 +79,13 @@ export default function Home() {
   const accounts = trpc.erp.dayBook.accounts.useQuery(undefined, { enabled: signedIn && active === "day-book" });
   const journals = trpc.erp.accounting.journals.useQuery(undefined, { enabled: signedIn && active === "accounting" });
   const trialBalance = trpc.erp.accounting.trialBalance.useQuery(undefined, { enabled: signedIn && active === "accounting" });
+  const journalPostingOptions = trpc.erp.accounting.postingOptions.useQuery(undefined, { enabled: signedIn && active === "accounting" });
+  const [journalDate, setJournalDate] = useState(localDateInput);
+  const [journalDescription, setJournalDescription] = useState("");
+  const [journalLinesDraft, setJournalLinesDraft] = useState<JournalLineDraft[]>([emptyJournalLine(), emptyJournalLine()]);
+  const [reversingJournal, setReversingJournal] = useState<{ journalId: number; journalNumber: string } | null>(null);
+  const [reversalDate, setReversalDate] = useState(localDateInput);
+  const [reversalDescription, setReversalDescription] = useState("");
   const administration = trpc.erp.administration.overview.useQuery(undefined, {
     enabled: signedIn && me.data?.role === "admin" && active === "administration",
   });
@@ -102,12 +120,57 @@ export default function Home() {
     onSuccess: async () => { toast.success("Expense submitted for approval"); setCreateOpen(false); await utils.erp.expenses.list.invalidate(); },
     onError: error => toast.error(error.message),
   });
+  const journalPost = trpc.erp.accounting.postJournal.useMutation({
+    onSuccess: async result => {
+      toast.success(`Journal ${result.journalNumber} posted`);
+      setJournalDescription("");
+      setJournalLinesDraft([emptyJournalLine(), emptyJournalLine()]);
+      await Promise.all([
+        utils.erp.accounting.journals.invalidate(),
+        utils.erp.accounting.trialBalance.invalidate(),
+        utils.erp.dayBook.list.invalidate(),
+      ]);
+    },
+  });
+  const journalReverse = trpc.erp.accounting.reverseJournal.useMutation({
+    onSuccess: async result => {
+      toast.success(`Reversal ${result.journalNumber} posted`);
+      setReversingJournal(null);
+      setReversalDescription("");
+      await Promise.all([
+        utils.erp.accounting.journals.invalidate(),
+        utils.erp.accounting.trialBalance.invalidate(),
+        utils.erp.dayBook.list.invalidate(),
+      ]);
+    },
+  });
 
   useEffect(() => { setMobileNav(false); setSearch(""); }, [location]);
   const lowStock = useMemo(
     () => (inventory.data ?? []).filter(product => Number(product.quantityOnHand) <= Number(product.minimumStock)).slice(0, 5),
     [inventory.data],
   );
+  const journalTotals = useMemo(() => journalLinesDraft.reduce((totals, line) => {
+    const debit = moneyToMinorUnits(line.debit);
+    const credit = moneyToMinorUnits(line.credit);
+    if (debit === null || credit === null) return { ...totals, valid: false };
+    const validLine = (debit > 0n) !== (credit > 0n);
+    return {
+      debit: totals.debit + debit,
+      credit: totals.credit + credit,
+      valid: totals.valid && validLine,
+    };
+  }, { debit: 0n, credit: 0n, valid: true }), [journalLinesDraft]);
+  const journalBalances = journalTotals.valid && journalTotals.debit > 0n && journalTotals.debit === journalTotals.credit;
+  const journalDateInOpenPeriod = journalPostingOptions.data?.periods.some(period =>
+    period.startDate <= journalDate && period.endDate >= journalDate,
+  ) ?? false;
+  const canPostJournal = journalPostingOptions.data !== undefined
+    && journalPostingOptions.data.accounts.length > 1
+    && journalPostingOptions.data.periods.length > 0
+    && journalDateInOpenPeriod
+    && journalBalances
+    && journalLinesDraft.every(line => line.accountId !== "");
   const canCreate = ["inventory", "sales", "purchases", "contacts", "expenses"].includes(active);
   const anyLoading = active === "inventory" ? inventory.isLoading
     : active === "sales" ? sales.isLoading
@@ -127,6 +190,29 @@ export default function Home() {
               : active === "accounting" ? journals.error ?? trialBalance.error
                 : active === "administration" ? administration.error
                   : summary.error;
+
+  const submitJournal = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    journalPost.mutate({
+      journalDate,
+      description: journalDescription.trim(),
+      lines: journalLinesDraft.map(line => ({
+        accountId: Number(line.accountId),
+        debit: line.debit,
+        credit: line.credit,
+        description: line.description.trim() || undefined,
+      })),
+    });
+  };
+  const submitReversal = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!reversingJournal) return;
+    journalReverse.mutate({
+      journalId: reversingJournal.journalId,
+      journalDate: reversalDate,
+      description: reversalDescription.trim(),
+    });
+  };
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -301,21 +387,101 @@ export default function Home() {
             </section>
           )}
           {signedIn && !anyLoading && !currentError && active === "accounting" && (
-            <div className="accounting-workspace">
-              <section className="panel module-panel"><PanelTitle title="Trial balance" subtitle="Posted journals only" />
-                <DataTable headers={["CODE", "ACCOUNT", "DEBIT", "CREDIT"]} empty="No chart of accounts found.">
-                  {(trialBalance.data ?? []).map(row => <tr key={row.accountId}><td className="strong-cell">{row.accountCode}</td><td>{row.accountName}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td></tr>)}
-                </DataTable>
-              </section>
-              <section className="panel module-panel"><PanelTitle title="Journal entries" subtitle={`${journals.data?.length ?? 0} entries`} />
-                <DataTable headers={["DATE", "JOURNAL", "SOURCE", "DESCRIPTION", "DEBIT", "CREDIT", "STATUS"]} empty="No journals found.">
-                  {(journals.data ?? []).map(row => <tr key={row.journalId}>
-                    <td>{dateText(row.journalDate)}</td><td className="strong-cell">{row.journalNumber}</td><td>{row.sourceType || "Manual"}</td><td>{row.description || "—"}</td>
-                    <td>{money(row.debitTotal)}</td><td>{money(row.creditTotal)}</td><td><StatusBadge status={row.postingStatus} /></td>
-                  </tr>)}
-                </DataTable>
-              </section>
-            </div>
+            <>
+              {journalPostingOptions.isLoading && <div className="panel table-empty" role="status">Loading journal posting options…</div>}
+              {journalPostingOptions.error?.data?.code === "FORBIDDEN" && (
+                <div className="panel border border-blue-200 bg-blue-50 p-4 text-sm text-blue-900" role="status">
+                  <b>Journal posting permission required</b>
+                  <p>Your account can view accounting records but does not have permission to post journals.</p>
+                </div>
+              )}
+              {journalPostingOptions.isError && journalPostingOptions.error?.data?.code !== "FORBIDDEN" && (
+                <div className="panel border border-red-200 bg-red-50 p-4 text-sm text-red-800" role="alert">
+                  <b>Could not load journal posting options</b><p>{journalPostingOptions.error.message}</p>
+                </div>
+              )}
+              {journalPostingOptions.data && (
+                <section className="panel module-panel" aria-labelledby="manual-journal-title">
+                  <PanelTitle title="Post a manual journal" subtitle="Debits must equal credits. A posted journal can only be corrected by reversal." />
+                  {journalPostingOptions.data.periods.length === 0
+                    ? <div className="table-empty"><b>No open accounting period</b><small>Open a fiscal year and accounting period before posting journals.</small></div>
+                    : journalPostingOptions.data.accounts.length < 2
+                      ? <div className="table-empty"><b>Not enough active accounts</b><small>At least two active chart-of-account entries are required.</small></div>
+                      : <form className="record-form" onSubmit={submitJournal}>
+                        <div className="form-two">
+                          <label>Journal date<input type="date" value={journalDate} onChange={event => setJournalDate(event.target.value)} required /></label>
+                          <label>Description<input value={journalDescription} onChange={event => setJournalDescription(event.target.value)} maxLength={255} required /></label>
+                        </div>
+                        {!journalDateInOpenPeriod && <p className="text-sm text-amber-700" role="status">Choose a date in one of the open periods: {journalPostingOptions.data.periods.map(period => `${period.yearName} ${period.periodName} (${period.startDate} – ${period.endDate})`).join("; ")}.</p>}
+                        <div className="space-y-3">
+                          {journalLinesDraft.map((line, index) => (
+                            <fieldset key={index} className="rounded-lg border border-slate-200 p-3">
+                              <legend className="px-1 text-xs font-semibold text-slate-600">Line {index + 1}</legend>
+                              <div className="grid gap-3 md:grid-cols-2">
+                                <label>Account<select value={line.accountId} onChange={event => setJournalLinesDraft(lines => lines.map((item, lineIndex) => lineIndex === index ? { ...item, accountId: event.target.value } : item))} required>
+                                  <option value="">Select an account</option>
+                                  {journalPostingOptions.data.accounts.map(account => <option value={account.accountId} key={account.accountId}>{account.accountCode} · {account.accountName}</option>)}
+                                </select></label>
+                                <label>Line description<input value={line.description} onChange={event => setJournalLinesDraft(lines => lines.map((item, lineIndex) => lineIndex === index ? { ...item, description: event.target.value } : item))} maxLength={255} /></label>
+                                <label>Debit<input inputMode="decimal" value={line.debit} onChange={event => setJournalLinesDraft(lines => lines.map((item, lineIndex) => lineIndex === index ? { ...item, debit: event.target.value } : item))} pattern="(?:0|[1-9][0-9]{0,12})(?:\\.[0-9]{1,2})?" required /></label>
+                                <label>Credit<input inputMode="decimal" value={line.credit} onChange={event => setJournalLinesDraft(lines => lines.map((item, lineIndex) => lineIndex === index ? { ...item, credit: event.target.value } : item))} pattern="(?:0|[1-9][0-9]{0,12})(?:\\.[0-9]{1,2})?" required /></label>
+                              </div>
+                              {journalLinesDraft.length > 2 && <button type="button" className="text-sm text-red-700 underline" onClick={() => setJournalLinesDraft(lines => lines.filter((_, lineIndex) => lineIndex !== index))}>Remove line {index + 1}</button>}
+                            </fieldset>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <button type="button" className="button button-secondary" onClick={() => setJournalLinesDraft(lines => [...lines, emptyJournalLine()])} disabled={journalLinesDraft.length >= 100}><Plus size={15} />Add line</button>
+                          <div className="text-right text-sm" aria-live="polite">
+                            <div>Debits: {String(journalTotals.debit / 100n)}.{String(journalTotals.debit % 100n).padStart(2, "0")}</div>
+                            <div>Credits: {String(journalTotals.credit / 100n)}.{String(journalTotals.credit % 100n).padStart(2, "0")}</div>
+                            <b className={journalBalances ? "text-emerald-700" : "text-red-700"}>{journalBalances ? "Balanced" : "Not balanced"}</b>
+                          </div>
+                        </div>
+                        {journalPost.error && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">{journalPost.error.message}</p>}
+                        <button type="submit" className="button button-primary w-full sm:w-auto" disabled={!canPostJournal || journalPost.isPending}>
+                          {journalPost.isPending ? "Posting journal…" : "Post journal"}<ArrowRight size={15} />
+                        </button>
+                      </form>}
+                </section>
+              )}
+              <div className="accounting-workspace">
+                <section className="panel module-panel"><PanelTitle title="Trial balance" subtitle="Posted journals only" />
+                  <DataTable headers={["CODE", "ACCOUNT", "DEBIT", "CREDIT"]} empty="No chart of accounts found.">
+                    {(trialBalance.data ?? []).map(row => <tr key={row.accountId}><td className="strong-cell">{row.accountCode}</td><td>{row.accountName}</td><td>{money(row.debit)}</td><td>{money(row.credit)}</td></tr>)}
+                  </DataTable>
+                </section>
+                <section className="panel module-panel"><PanelTitle title="Journal entries" subtitle={`${journals.data?.length ?? 0} entries`} />
+                  <DataTable headers={["DATE", "JOURNAL", "SOURCE", "DESCRIPTION", "DEBIT", "CREDIT", "STATUS", "ACTION"]} empty="No journals found.">
+                    {(journals.data ?? []).map(row => <tr key={row.journalId}>
+                      <td>{dateText(row.journalDate)}</td><td className="strong-cell">{row.journalNumber}</td><td>{row.sourceType || "Manual"}</td><td>{row.description || "—"}</td>
+                      <td>{money(row.debitTotal)}</td><td>{money(row.creditTotal)}</td><td><StatusBadge status={row.postingStatus} /></td>
+                      <td>{row.postingStatus === "POSTED" && journalPostingOptions.data
+                        ? <button type="button" className="button button-secondary" onClick={() => {
+                          setReversalDate(localDateInput());
+                          setReversalDescription("");
+                          setReversingJournal({ journalId: row.journalId, journalNumber: row.journalNumber });
+                        }}>Reverse</button>
+                        : "—"}</td>
+                    </tr>)}
+                  </DataTable>
+                </section>
+              </div>
+              {reversingJournal && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !journalReverse.isPending) setReversingJournal(null); }}>
+                <section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="reverse-journal-title">
+                  <div className="modal-header"><div><div className="eyebrow">REVERSAL JOURNAL</div><h2 id="reverse-journal-title">Reverse {reversingJournal.journalNumber}</h2><p>The original remains in history; a new journal will post the exact opposite entries.</p></div>
+                    <button className="icon-button" onClick={() => setReversingJournal(null)} aria-label="Close reversal dialog" disabled={journalReverse.isPending}><X size={18} /></button>
+                  </div>
+                  <form className="record-form" onSubmit={submitReversal}>
+                    <label>Reversal date<input type="date" value={reversalDate} onChange={event => setReversalDate(event.target.value)} required /></label>
+                    <label>Reason<input value={reversalDescription} onChange={event => setReversalDescription(event.target.value)} maxLength={255} required /></label>
+                    {journalReverse.error && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">{journalReverse.error.message}</p>}
+                    <div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setReversingJournal(null)} disabled={journalReverse.isPending}>Cancel</button>
+                      <button type="submit" className="button button-primary" disabled={journalReverse.isPending}>{journalReverse.isPending ? "Posting reversal…" : "Post reversal"}</button></div>
+                  </form>
+                </section>
+              </div>}
+            </>
           )}
           {signedIn && !anyLoading && !currentError && active === "administration" && (
             <section className="panel module-panel">

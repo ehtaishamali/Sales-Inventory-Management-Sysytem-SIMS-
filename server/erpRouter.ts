@@ -1367,6 +1367,36 @@ export const erpRouter = router({
   }),
 
   accounting: router({
+    postingOptions: erpProcedure("accounting", "post").query(async () => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const [accounts, periods] = await Promise.all([
+        db.select({
+          accountId: chartOfAccounts.accountId,
+          accountCode: chartOfAccounts.accountCode,
+          accountName: chartOfAccounts.accountName,
+        }).from(chartOfAccounts).where(and(
+          eq(chartOfAccounts.status, 1),
+          isNull(chartOfAccounts.deletedAt),
+          or(isNull(chartOfAccounts.branchId), eq(chartOfAccounts.branchId, branch.branchId)),
+        )).orderBy(asc(chartOfAccounts.accountCode)),
+        db.select({
+          periodId: accountingPeriods.periodId,
+          periodName: accountingPeriods.periodName,
+          startDate: accountingPeriods.startDate,
+          endDate: accountingPeriods.endDate,
+          fiscalYearId: fiscalYears.fiscalYearId,
+          yearName: fiscalYears.yearName,
+        }).from(accountingPeriods)
+          .innerJoin(fiscalYears, eq(accountingPeriods.fiscalYearId, fiscalYears.fiscalYearId))
+          .where(and(
+            eq(fiscalYears.branchId, branch.branchId),
+            eq(fiscalYears.status, "OPEN"),
+            eq(accountingPeriods.periodStatus, "OPEN"),
+          )).orderBy(asc(accountingPeriods.startDate)),
+      ]);
+      return { accounts, periods };
+    }),
     postJournal: erpProcedure("accounting", "post").input(journalPostingInput).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);

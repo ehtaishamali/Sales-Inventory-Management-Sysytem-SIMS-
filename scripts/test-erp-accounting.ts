@@ -60,9 +60,13 @@ try {
     ],
   };
   const accountingCaller = caller.erp.accounting as unknown as {
+    postingOptions: () => Promise<{ accounts: { accountId: number }[]; periods: { periodId: number }[] }>;
     postJournal: (input: typeof balancedEntry) => Promise<{ journalId: number; journalNumber: string; status: string }>;
     reverseJournal: (input: { journalId: number; journalDate: string; description: string }) => Promise<{ reversalJournalId: number; status: string }>;
   };
+  const postingOptions = await accountingCaller.postingOptions();
+  assert.ok(postingOptions.accounts.some(account => account.accountId === cashAccountId));
+  assert.ok(postingOptions.periods.some(period => period.periodId === periodId));
   assert.equal(typeof accountingCaller.postJournal, "function", "accounting.postJournal must implement a posting workflow.");
 
   const posted = await accountingCaller.postJournal(balancedEntry);

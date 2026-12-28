@@ -18,15 +18,17 @@ The authenticated `erp` tRPC router backs the module screens in `Home.tsx`:
 
 - Dashboard summary; inventory options, product list and product creation. The router also exposes stock adjustment, opening stock, warehouse transfer, and partial goods receipt procedures; those stock-operation forms are not yet wired into the frontend.
 - Contact list and creation, including customer/supplier profile rows.
-- Sales and purchase lists, options and draft creation.
+- Sales and purchase lists, options and draft creation; customer receipts and supplier payments for finalized invoices.
 - Expense list/options and pending-expense creation.
 - Day Book posted activity and financial accounts; accounting journals and trial balance; administration overview.
 
-These are database-backed reads and limited creation flows, not complete transaction posting. Sales and purchase creation remains draft-only, and expenses remain pending approval. Creating a draft does not post stock; receiving goods against a purchase updates stock without finalizing its financial accounting. Sales finalization, purchase accounting finalization, payments, returns, and reversals must still be implemented atomically with the stock and double-entry rules above before enabling those workflows.
+These are database-backed reads and limited creation flows, not complete transaction posting. Sales and purchase creation remains draft-only, and expenses remain pending approval. Creating a draft does not post stock; receiving goods against a purchase updates stock without finalizing its financial accounting. Customer and supplier payments are available only for finalized, customer/supplier-linked invoices. Sales finalization, purchase accounting finalization, returns, refunds, and reversals must still be implemented atomically with the stock and double-entry rules above before enabling those workflows.
 
 Stock adjustments, opening balances, warehouse transfers, and goods receipts are posted atomically with audit records. Quantities use decimal strings and integer milli-units; stock-affecting operations lock their source documents/products and stock balances, and transfers reject insufficient stock. Opening stock is restricted to zero-on-hand items and can be recorded only once per item/warehouse/fiscal year. Goods receipts support partial quantities and reject totals above the purchase line quantity. The additive `0006_goods_receipt_items.sql` migration tracks receipt quantities per purchase line. The MySQL 8.4 integration suite exercises exact quantities, opening stock, paired transfer movements, partial receipts, over-receipt rejection, authorization-safe error handling, audit capture, and rollback.
 
 Manual accounting journals are posted with exact two-decimal string amounts inside a database transaction. An open fiscal year and accounting period must cover the journal date; all accounts and optional contacts must be active and scoped to the default branch. The database permits journal lines only while the parent is a draft and enforces at least two lines with equal, non-zero debit/credit totals when the journal transitions to posted. Posted entries and lines cannot be edited or deleted. Corrections use an atomic reversal journal with swapped debit/credit lines, and the original is marked reversed. Posting and reversal both require the `accounting.post` permission and write audit records in the same transaction. The Accountant role receives that permission through additive migration `0008_balanced_journal_posting.sql`.
+
+Customer receipts and supplier payments lock the finalized invoice row before checking its exact DECIMAL due amount, so simultaneous payments cannot over-apply an invoice. Amounts must be positive, cannot exceed the remaining due, and supplier disbursements cannot exceed the selected financial account's recorded balance. Each operation writes a payment record, posts a balanced journal (receipt: debit cash/bank, credit receivable; supplier payment: debit payable, credit cash/bank), updates invoice paid/due/payment status and financial-account balance, and records an audit event atomically. Journal lines carry the customer/supplier contact for ledger reporting. The two workflows require `sales.receive_payment` and `purchases.pay_supplier`; the Accountant and administrator roles receive those permissions through `0009_t008_payments.sql`. These permissions are not granted to Salesperson by default. `scripts/test-erp-payments.ts` runs on MySQL 8.4 and covers partial/full settlement, invalid amounts, overpayment, concurrent receipts, period and account-balance guards, ledger lines, role permissions, and audit records.
 
 ## Module map
 
@@ -51,6 +53,8 @@ Manual accounting journals are posted with exact two-decimal string amounts insi
 - `purchase_invoices` have many items/payments and generate supplier payables and stock increases after finalization.
 - `purchase_returns` reverse purchase values and optionally produce refunds or debit notes.
 - `sales` have many items/payments and belong to a warehouse and optional customer profile.
+- `sale_payments` each link one customer receipt to its invoice, financial account, method, user, and posted journal.
+- `purchase_payments` each link one supplier disbursement to its invoice, financial account, method, user, and posted journal.
 - Sales decrease stock and create receivables for credit amounts after finalization.
 - `sales_returns` and approved restock items reverse sale quantities and create restock movements.
 - `sales_refunds` and `sales_credit_notes` are separate from original receipts.
@@ -199,12 +203,14 @@ HAVING ABS(SUM(jl.debit) - SUM(jl.credit)) > 0.001;
 ## Migration and backup strategy
 
 1. Back up the database immediately before migrations and retain a pre-migration restore point.
-2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, `0004_bootstrap_seed`, `0005_role_permissions`, then `0006_goods_receipt_items`.
+2. Apply the registered migrations in order with `pnpm db:migrate` (also run during backend startup): `0000_initial_users`, `0001_business_records`, `0002_complete_sims_schema`, `0003_schema_orm_parity`, `0004_bootstrap_seed`, `0005_role_permissions`, `0006_goods_receipt_items`, `0007_self_hosted_auth`, `0008_balanced_journal_posting`, and `0009_t008_payments`.
 3. `0002_complete_sims_schema.sql` is idempotent for databases where the schema was previously applied manually. `0003_schema_orm_parity.sql` normalizes MySQL's `TINYINT(1)` display width to Drizzle's `TINYINT` representation without changing values or defaults.
 4. `0004_bootstrap_seed.sql` installs repeatable baseline roles, permissions, payment methods, units, categories, account groups, default branch, warehouse, chart of accounts, and cash account. It intentionally does not seed tax rates; configure tax rules for the business and applicable period.
 5. `0005_role_permissions.sql` adds the required ERP permissions and least-privilege seed role grants. It does not assign users to roles; access is denied until a trusted administrator provisions the assignment.
 6. `0006_goods_receipt_items.sql` adds per-purchase-line quantities for partial goods receipts; it does not rewrite existing tables or migrations.
-7. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
+7. `0008_balanced_journal_posting.sql` adds balanced-posting guards and the accountant journal-posting grant.
+8. `0009_t008_payments.sql` adds customer-receipt and supplier-payment permissions, granted to accountants and administrator roles.
+9. `0003_sims_seed_data.sql` remains a separate, unregistered development/test seed file and is not run automatically.
 8. Back up using MySQL logical dumps with routines/events/triggers or a consistent InnoDB snapshot method.
 9. Test future migrations on an anonymized copy, verify foreign keys and journal balance invariants, then deploy during a maintenance window.
 10. For large deployments, split future migrations by module and generate Drizzle snapshots for schema parity.

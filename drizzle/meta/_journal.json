@@ -64,6 +64,13 @@
       "when": 1798448020721,
       "tag": "0008_balanced_journal_posting",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "5",
+      "when": 1798457664016,
+      "tag": "0009_t008_payments",
+      "breakpoints": true
     }
   ]
 }

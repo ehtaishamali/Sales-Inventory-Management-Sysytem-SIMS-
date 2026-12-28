@@ -52,6 +52,7 @@ const moneyToMinorUnits = (value: string) => {
 const routeToModule = (path: string): ModuleKey => modules.find(module => module.path === path)?.id ?? "dashboard";
 type JournalLineDraft = { accountId: string; debit: string; credit: string; description: string };
 const emptyJournalLine = (): JournalLineDraft => ({ accountId: "", debit: "0.00", credit: "0.00", description: "" });
+type PaymentTarget = { type: "customer" | "supplier"; id: number; invoiceNumber: string; contactName: string; dueAmount: string };
 
 export default function Home() {
   const [location, setLocation] = useLocation();
@@ -71,8 +72,10 @@ export default function Home() {
   const contacts = trpc.erp.contacts.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "contacts" });
   const sales = trpc.erp.sales.list.useQuery({ search: search || undefined }, { enabled: signedIn && (active === "sales" || active === "dashboard") });
   const saleOptions = trpc.erp.sales.options.useQuery(undefined, { enabled: signedIn && active === "sales" });
+  const salesPaymentOptions = trpc.erp.sales.paymentOptions.useQuery(undefined, { enabled: signedIn && active === "sales" });
   const purchases = trpc.erp.purchases.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "purchases" });
   const purchaseOptions = trpc.erp.purchases.options.useQuery(undefined, { enabled: signedIn && active === "purchases" });
+  const purchasePaymentOptions = trpc.erp.purchases.paymentOptions.useQuery(undefined, { enabled: signedIn && active === "purchases" });
   const expenses = trpc.erp.expenses.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "expenses" });
   const expenseOptions = trpc.erp.expenses.options.useQuery(undefined, { enabled: signedIn && active === "expenses" });
   const dayBook = trpc.erp.dayBook.list.useQuery(undefined, { enabled: signedIn && active === "day-book" });
@@ -86,6 +89,12 @@ export default function Home() {
   const [reversingJournal, setReversingJournal] = useState<{ journalId: number; journalNumber: string } | null>(null);
   const [reversalDate, setReversalDate] = useState(localDateInput);
   const [reversalDescription, setReversalDescription] = useState("");
+  const [paymentTarget, setPaymentTarget] = useState<PaymentTarget | null>(null);
+  const [paymentAmount, setPaymentAmount] = useState("");
+  const [paymentDate, setPaymentDate] = useState(localDateInput);
+  const [paymentAccountId, setPaymentAccountId] = useState("");
+  const [paymentMethodId, setPaymentMethodId] = useState("");
+  const [paymentReference, setPaymentReference] = useState("");
   const administration = trpc.erp.administration.overview.useQuery(undefined, {
     enabled: signedIn && me.data?.role === "admin" && active === "administration",
   });
@@ -119,6 +128,36 @@ export default function Home() {
   const expenseCreate = trpc.erp.expenses.createPending.useMutation({
     onSuccess: async () => { toast.success("Expense submitted for approval"); setCreateOpen(false); await utils.erp.expenses.list.invalidate(); },
     onError: error => toast.error(error.message),
+  });
+  const receiveCustomerPayment = trpc.erp.sales.receivePayment.useMutation({
+    onSuccess: async result => {
+      toast.success(`Customer receipt posted · ${result.dueAmount} remaining`);
+      setPaymentTarget(null);
+      setPaymentAmount("");
+      setPaymentReference("");
+      await Promise.all([
+        utils.erp.sales.list.invalidate(),
+        utils.erp.accounting.journals.invalidate(),
+        utils.erp.accounting.trialBalance.invalidate(),
+        utils.erp.dayBook.list.invalidate(),
+        utils.erp.dashboard.summary.invalidate(),
+      ]);
+    },
+  });
+  const paySupplier = trpc.erp.purchases.paySupplier.useMutation({
+    onSuccess: async result => {
+      toast.success(`Supplier payment posted · ${result.dueAmount} remaining`);
+      setPaymentTarget(null);
+      setPaymentAmount("");
+      setPaymentReference("");
+      await Promise.all([
+        utils.erp.purchases.list.invalidate(),
+        utils.erp.accounting.journals.invalidate(),
+        utils.erp.accounting.trialBalance.invalidate(),
+        utils.erp.dayBook.list.invalidate(),
+        utils.erp.dashboard.summary.invalidate(),
+      ]);
+    },
   });
   const journalPost = trpc.erp.accounting.postJournal.useMutation({
     onSuccess: async result => {
@@ -212,6 +251,30 @@ export default function Home() {
       journalDate: reversalDate,
       description: reversalDescription.trim(),
     });
+  };
+  const activePaymentOptions = paymentTarget?.type === "customer" ? salesPaymentOptions.data : purchasePaymentOptions.data;
+  const paymentPending = receiveCustomerPayment.isPending || paySupplier.isPending;
+  const paymentAmountCents = moneyToMinorUnits(paymentAmount);
+  const paymentDueCents = paymentTarget ? moneyToMinorUnits(paymentTarget.dueAmount) : null;
+  const paymentAmountValid = paymentAmountCents !== null
+    && paymentAmountCents > 0n
+    && paymentDueCents !== null
+    && paymentAmountCents <= paymentDueCents;
+  const submitPayment = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!paymentTarget || !paymentAccountId || !paymentMethodId || !paymentAmountValid) return;
+    const values = {
+      amount: paymentAmount,
+      paymentDate,
+      financialAccountId: Number(paymentAccountId),
+      paymentMethodId: Number(paymentMethodId),
+      referenceNumber: paymentReference.trim() || undefined,
+    };
+    if (paymentTarget.type === "customer") {
+      receiveCustomerPayment.mutate({ ...values, saleId: paymentTarget.id });
+    } else {
+      paySupplier.mutate({ ...values, purchaseId: paymentTarget.id });
+    }
   };
 
   const onSubmit = (event: FormEvent<HTMLFormElement>) => {
@@ -345,10 +408,24 @@ export default function Home() {
           {signedIn && !anyLoading && !currentError && active === "sales" && (
             <section className="panel module-panel">
               <PanelTitle title="Sales invoices" subtitle="New invoices are saved as drafts and do not change stock or accounting balances." />
-              <DataTable headers={["INVOICE", "CUSTOMER", "DATE", "TOTAL", "PAID", "DUE", "STATUS"]} empty="No sales invoices found.">
+              {salesPaymentOptions.error?.data?.code === "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Your role can view invoices but cannot receive payments.</p>}
+              {salesPaymentOptions.isError && salesPaymentOptions.error?.data?.code !== "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-red-700" role="alert">Payment options unavailable: {salesPaymentOptions.error.message}</p>}
+              <DataTable headers={["INVOICE", "CUSTOMER", "DATE", "TOTAL", "PAID", "DUE", "STATUS", "PAYMENT"]} empty="No sales invoices found.">
                 {(sales.data ?? []).map(row => <tr key={row.saleId}>
                   <td className="strong-cell">{row.invoiceNumber}</td><td>{row.customerName || "Walk-in customer"}</td><td>{dateText(row.saleDate)}</td>
                   <td>{money(row.grandTotal)}</td><td>{money(row.paidAmount)}</td><td>{money(row.dueAmount)}</td><td><StatusBadge status={row.saleStatus} /></td>
+                  <td>{row.saleStatus === "FINALIZED" && Number(row.dueAmount) > 0 && salesPaymentOptions.data
+                    ? <button type="button" className="button button-secondary" onClick={() => {
+                      setPaymentTarget({ type: "customer", id: row.saleId, invoiceNumber: row.invoiceNumber, contactName: row.customerName || "Customer", dueAmount: row.dueAmount });
+                      setPaymentAmount(row.dueAmount);
+                      setPaymentDate(localDateInput());
+                      setPaymentAccountId(String(salesPaymentOptions.data.accounts[0]?.accountId ?? ""));
+                      setPaymentMethodId(String(salesPaymentOptions.data.methods[0]?.paymentMethodId ?? ""));
+                      setPaymentReference("");
+                      receiveCustomerPayment.reset();
+                      paySupplier.reset();
+                    }}>Receive</button>
+                    : "—"}</td>
                 </tr>)}
               </DataTable>
             </section>
@@ -356,10 +433,24 @@ export default function Home() {
           {signedIn && !anyLoading && !currentError && active === "purchases" && (
             <section className="panel module-panel">
               <PanelTitle title="Purchase invoices" subtitle="Draft invoices are recorded without updating stock or payables." />
-              <DataTable headers={["INVOICE", "SUPPLIER", "DATE", "TOTAL", "PAID", "DUE", "STATUS"]} empty="No purchase invoices found.">
+              {purchasePaymentOptions.error?.data?.code === "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Your role can view invoices but cannot make supplier payments.</p>}
+              {purchasePaymentOptions.isError && purchasePaymentOptions.error?.data?.code !== "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-red-700" role="alert">Payment options unavailable: {purchasePaymentOptions.error.message}</p>}
+              <DataTable headers={["INVOICE", "SUPPLIER", "DATE", "TOTAL", "PAID", "DUE", "STATUS", "PAYMENT"]} empty="No purchase invoices found.">
                 {(purchases.data ?? []).map(row => <tr key={row.purchaseId}>
                   <td className="strong-cell">{row.invoiceNumber}</td><td>{row.supplierName}</td><td>{dateText(row.purchaseDate)}</td>
                   <td>{money(row.grandTotal)}</td><td>{money(row.paidAmount)}</td><td>{money(row.dueAmount)}</td><td><StatusBadge status={row.purchaseStatus} /></td>
+                  <td>{row.purchaseStatus === "FINALIZED" && Number(row.dueAmount) > 0 && purchasePaymentOptions.data
+                    ? <button type="button" className="button button-secondary" onClick={() => {
+                      setPaymentTarget({ type: "supplier", id: row.purchaseId, invoiceNumber: row.invoiceNumber, contactName: row.supplierName, dueAmount: row.dueAmount });
+                      setPaymentAmount(row.dueAmount);
+                      setPaymentDate(localDateInput());
+                      setPaymentAccountId(String(purchasePaymentOptions.data.accounts[0]?.accountId ?? ""));
+                      setPaymentMethodId(String(purchasePaymentOptions.data.methods[0]?.paymentMethodId ?? ""));
+                      setPaymentReference("");
+                      receiveCustomerPayment.reset();
+                      paySupplier.reset();
+                    }}>Pay supplier</button>
+                    : "—"}</td>
                 </tr>)}
               </DataTable>
             </section>
@@ -542,6 +633,38 @@ export default function Home() {
                 <Plus size={16} />Save {info.singular}
               </button></div>
           </form>
+        </section>
+      </div>}
+      {paymentTarget && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !paymentPending) setPaymentTarget(null); }}>
+        <section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="payment-title">
+          <div className="modal-header"><div><div className="eyebrow">{paymentTarget.type === "customer" ? "CUSTOMER RECEIPT" : "SUPPLIER PAYMENT"}</div>
+            <h2 id="payment-title">{paymentTarget.type === "customer" ? "Receive payment" : "Pay supplier"}</h2>
+            <p>{paymentTarget.invoiceNumber} · {paymentTarget.contactName}<br />Remaining balance: {money(paymentTarget.dueAmount)}</p></div>
+            <button className="icon-button" onClick={() => setPaymentTarget(null)} aria-label="Close payment dialog" disabled={paymentPending}><X size={18} /></button>
+          </div>
+          {(paymentTarget.type === "customer" ? salesPaymentOptions.isLoading : purchasePaymentOptions.isLoading)
+            ? <div className="table-empty" role="status">Loading payment accounts and methods…</div>
+            : !activePaymentOptions
+              ? <div className="table-empty" role="alert"><b>Payment options unavailable</b><small>{(paymentTarget.type === "customer" ? salesPaymentOptions.error : purchasePaymentOptions.error)?.message || "No authorized payment options are available."}</small></div>
+              : activePaymentOptions.accounts.length === 0 || activePaymentOptions.methods.length === 0
+                ? <div className="table-empty" role="alert"><b>Payment setup incomplete</b><small>Configure an active cash or bank account and a payment method before recording payments.</small></div>
+                : <form className="record-form" onSubmit={submitPayment}>
+                  <label>Amount<input type="text" inputMode="decimal" value={paymentAmount} onChange={event => setPaymentAmount(event.target.value)} pattern="(?:0|[1-9][0-9]{0,12})(?:\\.[0-9]{1,2})?" maxLength={16} required /></label>
+                  {paymentAmount !== "" && !paymentAmountValid && <p className="text-sm text-red-700" role="alert">Enter a positive amount up to the remaining balance, with no more than two decimal places.</p>}
+                  <label>Payment date<input type="date" value={paymentDate} onChange={event => setPaymentDate(event.target.value)} required /></label>
+                  <label>Cash or bank account<select value={paymentAccountId} onChange={event => setPaymentAccountId(event.target.value)} required>
+                    <option value="">Select an account</option>{activePaymentOptions.accounts.map(account => <option value={account.accountId} key={account.accountId}>{account.accountName} · {account.accountType}</option>)}
+                  </select></label>
+                  <label>Payment method<select value={paymentMethodId} onChange={event => setPaymentMethodId(event.target.value)} required>
+                    <option value="">Select a method</option>{activePaymentOptions.methods.map(method => <option value={method.paymentMethodId} key={method.paymentMethodId}>{method.methodName}</option>)}
+                  </select></label>
+                  <label>Reference number<input value={paymentReference} onChange={event => setPaymentReference(event.target.value)} maxLength={100} /></label>
+                  {(paymentTarget.type === "customer" ? receiveCustomerPayment.error : paySupplier.error) && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">
+                    {(paymentTarget.type === "customer" ? receiveCustomerPayment.error : paySupplier.error)?.message}
+                  </p>}
+                  <div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setPaymentTarget(null)} disabled={paymentPending}>Cancel</button>
+                    <button type="submit" className="button button-primary" disabled={paymentPending || !paymentAmountValid}>{paymentPending ? "Posting payment…" : paymentTarget.type === "customer" ? "Post receipt" : "Post supplier payment"}</button></div>
+                </form>}
         </section>
       </div>}
     </div>

@@ -20,13 +20,16 @@ import {
   journalEntries,
   journalLines,
   openingStock,
+  paymentMethods,
   products,
   productVariants,
   purchaseInvoices,
   purchaseItems,
+  purchasePayments,
   roles,
   sales,
   saleItems,
+  salePayments,
   stockBalances,
   stockAdjustmentItems,
   stockAdjustments,
@@ -141,6 +144,28 @@ const journalReversalInput = z.object({
   journalId: z.number().int().positive(),
   journalDate: z.string().date(),
   description: z.string().trim().min(1).max(255),
+});
+const customerReceiptInput = z.object({
+  saleId: z.number().int().positive(),
+  amount: journalMoney,
+  paymentDate: z.string().date(),
+  financialAccountId: z.number().int().positive(),
+  paymentMethodId: z.number().int().positive(),
+  referenceNumber: z.string().trim().max(100).optional(),
+}).refine(input => moneyToCents(input.amount) > 0n, {
+  path: ["amount"],
+  message: "Payment amount must be greater than zero.",
+});
+const supplierPaymentInput = z.object({
+  purchaseId: z.number().int().positive(),
+  amount: journalMoney,
+  paymentDate: z.string().date(),
+  financialAccountId: z.number().int().positive(),
+  paymentMethodId: z.number().int().positive(),
+  referenceNumber: z.string().trim().max(100).optional(),
+}).refine(input => moneyToCents(input.amount) > 0n, {
+  path: ["amount"],
+  message: "Payment amount must be greater than zero.",
 });
 
 function moneyToCents(value: string) {
@@ -1072,6 +1097,33 @@ export const erpRouter = router({
   }),
 
   sales: router({
+    paymentOptions: erpProcedure("sales", "receive_payment").query(async () => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const [accounts, methods] = await Promise.all([
+        db.select({
+          accountId: financialAccounts.accountId,
+          accountName: financialAccounts.accountName,
+          accountType: financialAccounts.accountType,
+        }).from(financialAccounts)
+          .innerJoin(chartOfAccounts, eq(financialAccounts.glAccountId, chartOfAccounts.accountId))
+          .where(and(
+            eq(financialAccounts.branchId, branch.branchId),
+            eq(financialAccounts.status, 1),
+            eq(chartOfAccounts.status, 1),
+            eq(chartOfAccounts.accountType, "ASSET"),
+            isNull(chartOfAccounts.deletedAt),
+            or(isNull(chartOfAccounts.branchId), eq(chartOfAccounts.branchId, branch.branchId)),
+          )).orderBy(asc(financialAccounts.accountName)),
+        db.select({
+          paymentMethodId: paymentMethods.paymentMethodId,
+          methodName: paymentMethods.methodName,
+        }).from(paymentMethods)
+          .where(and(eq(paymentMethods.status, 1), eq(paymentMethods.affectsCash, 1)))
+          .orderBy(asc(paymentMethods.methodName)),
+      ]);
+      return { accounts, methods };
+    }),
     list: erpProcedure("sales", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
@@ -1095,6 +1147,153 @@ export const erpRouter = router({
             : sql`true`,
         ))
         .orderBy(desc(sales.saleDate)).limit(500);
+    }),
+    receivePayment: erpProcedure("sales", "receive_payment").input(customerReceiptInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const paymentAmount = moneyToCents(input.amount);
+      const journalNumber = reference("JRN");
+
+      return db.transaction(async tx => {
+        const [sale] = await tx.select().from(sales).where(and(
+          eq(sales.saleId, input.saleId),
+          eq(sales.branchId, branch.branchId),
+          isNull(sales.deletedAt),
+        )).for("update").limit(1);
+        if (!sale) throw new TRPCError({ code: "NOT_FOUND", message: "Sales invoice was not found in the active branch." });
+        if (sale.saleStatus !== "FINALIZED" || !sale.customerId) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Only finalized invoices with a customer account can receive payments." });
+        }
+        const due = moneyToCents(sale.dueAmount);
+        if (due <= 0n) throw new TRPCError({ code: "CONFLICT", message: "This sales invoice has no remaining balance." });
+        if (paymentAmount > due) throw new TRPCError({ code: "BAD_REQUEST", message: "Receipt exceeds the remaining invoice balance." });
+        const [customer] = await tx.select({
+          contactId: contacts.contactId,
+        }).from(customerProfiles).innerJoin(contacts, eq(customerProfiles.contactId, contacts.contactId))
+          .where(and(
+            eq(customerProfiles.customerId, sale.customerId),
+            eq(contacts.branchId, branch.branchId),
+            eq(contacts.status, 1),
+            isNull(contacts.deletedAt),
+          )).for("update").limit(1);
+        if (!customer) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The invoice customer is unavailable in the active branch." });
+        const [account] = await tx.select({
+          accountId: financialAccounts.accountId,
+          glAccountId: financialAccounts.glAccountId,
+          currentBalance: financialAccounts.currentBalance,
+        }).from(financialAccounts)
+          .innerJoin(chartOfAccounts, eq(financialAccounts.glAccountId, chartOfAccounts.accountId))
+          .where(and(
+            eq(financialAccounts.accountId, input.financialAccountId),
+            eq(financialAccounts.branchId, branch.branchId),
+            eq(financialAccounts.status, 1),
+            eq(chartOfAccounts.status, 1),
+            eq(chartOfAccounts.accountType, "ASSET"),
+            isNull(chartOfAccounts.deletedAt),
+            or(isNull(chartOfAccounts.branchId), eq(chartOfAccounts.branchId, branch.branchId)),
+          )).for("update").limit(1);
+        if (!account) throw new TRPCError({ code: "BAD_REQUEST", message: "Select an active cash or bank account for this branch." });
+        const [method] = await tx.select({ paymentMethodId: paymentMethods.paymentMethodId }).from(paymentMethods)
+          .where(and(
+            eq(paymentMethods.paymentMethodId, input.paymentMethodId),
+            eq(paymentMethods.status, 1),
+            eq(paymentMethods.affectsCash, 1),
+          )).limit(1);
+        if (!method) throw new TRPCError({ code: "BAD_REQUEST", message: "Select an active payment method that records a cash or bank movement." });
+        const fiscalYearRows = await tx.select().from(fiscalYears).where(and(
+          eq(fiscalYears.branchId, branch.branchId),
+          eq(fiscalYears.status, "OPEN"),
+          lte(fiscalYears.startDate, input.paymentDate),
+          gte(fiscalYears.endDate, input.paymentDate),
+        )).for("update");
+        if (fiscalYearRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The receipt date must fall within exactly one open fiscal year." });
+        }
+        const periodRows = await tx.select().from(accountingPeriods).where(and(
+          eq(accountingPeriods.fiscalYearId, fiscalYearRows[0].fiscalYearId),
+          eq(accountingPeriods.periodStatus, "OPEN"),
+          lte(accountingPeriods.startDate, input.paymentDate),
+          gte(accountingPeriods.endDate, input.paymentDate),
+        )).for("update");
+        if (periodRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The receipt date must fall within exactly one open accounting period." });
+        }
+        const [receivable] = await tx.select({ accountId: chartOfAccounts.accountId }).from(chartOfAccounts)
+          .where(and(
+            eq(chartOfAccounts.branchId, branch.branchId),
+            eq(chartOfAccounts.accountCode, "1200"),
+            eq(chartOfAccounts.accountType, "ASSET"),
+            eq(chartOfAccounts.status, 1),
+            isNull(chartOfAccounts.deletedAt),
+          )).for("update").limit(1);
+        if (!receivable) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Configure the active Accounts Receivable account (code 1200) before receiving customer payments." });
+
+        const amount = centsToMoney(paymentAmount);
+        const [paymentResult] = await tx.insert(salePayments).values({
+          saleId: sale.saleId,
+          financialAccountId: account.accountId,
+          paymentMethodId: method.paymentMethodId,
+          amount,
+          paymentDate: `${input.paymentDate} 00:00:00`,
+          referenceNumber: input.referenceNumber || null,
+          receivedBy: ctx.user.id,
+          status: "COMPLETED",
+        });
+        const paymentId = Number((paymentResult as { insertId?: number }).insertId);
+        const [journalResult] = await tx.insert(journalEntries).values({
+          branchId: branch.branchId,
+          fiscalYearId: fiscalYearRows[0].fiscalYearId,
+          accountingPeriodId: periodRows[0].periodId,
+          journalNumber,
+          journalDate: input.paymentDate,
+          sourceType: "CUSTOMER_RECEIPT",
+          sourceId: paymentId,
+          description: `Customer receipt for ${sale.invoiceNumber}`,
+          postingStatus: "DRAFT",
+          createdBy: ctx.user.id,
+        });
+        const journalId = Number((journalResult as { insertId?: number }).insertId);
+        await tx.insert(journalLines).values([
+          { journalId, accountId: account.glAccountId, contactId: customer.contactId, debit: amount, credit: "0.00", description: `Receipt ${input.referenceNumber ?? ""}`.trim() },
+          { journalId, accountId: receivable.accountId, contactId: customer.contactId, debit: "0.00", credit: amount, description: `Invoice ${sale.invoiceNumber}` },
+        ]);
+        await tx.update(journalEntries).set({
+          postingStatus: "POSTED",
+          postedAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+        }).where(and(eq(journalEntries.journalId, journalId), eq(journalEntries.postingStatus, "DRAFT")));
+        await tx.update(salePayments).set({ journalId }).where(eq(salePayments.paymentId, paymentId));
+
+        const remainingDue = due - paymentAmount;
+        const newPaid = moneyToCents(sale.paidAmount) + paymentAmount;
+        await tx.update(sales).set({
+          paidAmount: centsToMoney(newPaid),
+          dueAmount: centsToMoney(remainingDue),
+          paymentStatus: remainingDue === 0n ? "PAID" : "PARTIAL",
+        }).where(eq(sales.saleId, sale.saleId));
+        await tx.update(financialAccounts).set({
+          currentBalance: centsToMoney(moneyToCents(account.currentBalance) + paymentAmount),
+        }).where(eq(financialAccounts.accountId, account.accountId));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "RECEIVED_PAYMENT",
+          moduleName: "sales",
+          recordType: "sale_payment",
+          recordId: String(sale.saleId),
+          newValues: {
+            invoiceNumber: sale.invoiceNumber,
+            paymentAmount: amount,
+            remainingDue: centsToMoney(remainingDue),
+            journalNumber,
+          },
+        });
+        return {
+          paymentId,
+          journalNumber,
+          dueAmount: centsToMoney(remainingDue),
+          paymentStatus: remainingDue === 0n ? "PAID" as const : "PARTIAL" as const,
+        };
+      });
     }),
     options: erpProcedure("sales", "create").query(async () => {
       const db = await requiredDb();
@@ -1185,6 +1384,33 @@ export const erpRouter = router({
   }),
 
   purchases: router({
+    paymentOptions: erpProcedure("purchases", "pay_supplier").query(async () => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const [accounts, methods] = await Promise.all([
+        db.select({
+          accountId: financialAccounts.accountId,
+          accountName: financialAccounts.accountName,
+          accountType: financialAccounts.accountType,
+        }).from(financialAccounts)
+          .innerJoin(chartOfAccounts, eq(financialAccounts.glAccountId, chartOfAccounts.accountId))
+          .where(and(
+            eq(financialAccounts.branchId, branch.branchId),
+            eq(financialAccounts.status, 1),
+            eq(chartOfAccounts.status, 1),
+            eq(chartOfAccounts.accountType, "ASSET"),
+            isNull(chartOfAccounts.deletedAt),
+            or(isNull(chartOfAccounts.branchId), eq(chartOfAccounts.branchId, branch.branchId)),
+          )).orderBy(asc(financialAccounts.accountName)),
+        db.select({
+          paymentMethodId: paymentMethods.paymentMethodId,
+          methodName: paymentMethods.methodName,
+        }).from(paymentMethods)
+          .where(and(eq(paymentMethods.status, 1), eq(paymentMethods.affectsCash, 1)))
+          .orderBy(asc(paymentMethods.methodName)),
+      ]);
+      return { accounts, methods };
+    }),
     list: erpProcedure("purchases", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
@@ -1208,6 +1434,157 @@ export const erpRouter = router({
             : sql`true`,
         ))
         .orderBy(desc(purchaseInvoices.purchaseDate)).limit(500);
+    }),
+    paySupplier: erpProcedure("purchases", "pay_supplier").input(supplierPaymentInput).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const paymentAmount = moneyToCents(input.amount);
+      const journalNumber = reference("JRN");
+
+      return db.transaction(async tx => {
+        const [purchase] = await tx.select().from(purchaseInvoices).where(and(
+          eq(purchaseInvoices.purchaseId, input.purchaseId),
+          eq(purchaseInvoices.branchId, branch.branchId),
+          isNull(purchaseInvoices.deletedAt),
+        )).for("update").limit(1);
+        if (!purchase) throw new TRPCError({ code: "NOT_FOUND", message: "Purchase invoice was not found in the active branch." });
+        if (purchase.purchaseStatus !== "FINALIZED") {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Only finalized purchase invoices can be paid." });
+        }
+        const due = moneyToCents(purchase.dueAmount);
+        if (due <= 0n) throw new TRPCError({ code: "CONFLICT", message: "This purchase invoice has no remaining balance." });
+        if (paymentAmount > due) throw new TRPCError({ code: "BAD_REQUEST", message: "Payment exceeds the remaining supplier balance." });
+        const [supplier] = await tx.select({
+          contactId: contacts.contactId,
+        }).from(supplierProfiles).innerJoin(contacts, eq(supplierProfiles.contactId, contacts.contactId))
+          .where(and(
+            eq(supplierProfiles.supplierId, purchase.supplierId),
+            eq(contacts.branchId, branch.branchId),
+            eq(contacts.status, 1),
+            isNull(contacts.deletedAt),
+          )).for("update").limit(1);
+        if (!supplier) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The supplier is unavailable in the active branch." });
+        const [account] = await tx.select({
+          accountId: financialAccounts.accountId,
+          glAccountId: financialAccounts.glAccountId,
+          currentBalance: financialAccounts.currentBalance,
+        }).from(financialAccounts)
+          .innerJoin(chartOfAccounts, eq(financialAccounts.glAccountId, chartOfAccounts.accountId))
+          .where(and(
+            eq(financialAccounts.accountId, input.financialAccountId),
+            eq(financialAccounts.branchId, branch.branchId),
+            eq(financialAccounts.status, 1),
+            eq(chartOfAccounts.status, 1),
+            eq(chartOfAccounts.accountType, "ASSET"),
+            isNull(chartOfAccounts.deletedAt),
+            or(isNull(chartOfAccounts.branchId), eq(chartOfAccounts.branchId, branch.branchId)),
+          )).for("update").limit(1);
+        if (!account) throw new TRPCError({ code: "BAD_REQUEST", message: "Select an active cash or bank account for this branch." });
+        const accountBalance = moneyToCents(account.currentBalance);
+        if (paymentAmount > accountBalance) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "The selected financial account does not have enough recorded balance." });
+        }
+        const [method] = await tx.select({ paymentMethodId: paymentMethods.paymentMethodId }).from(paymentMethods)
+          .where(and(
+            eq(paymentMethods.paymentMethodId, input.paymentMethodId),
+            eq(paymentMethods.status, 1),
+            eq(paymentMethods.affectsCash, 1),
+          )).limit(1);
+        if (!method) throw new TRPCError({ code: "BAD_REQUEST", message: "Select an active payment method that records a cash or bank movement." });
+        const fiscalYearRows = await tx.select().from(fiscalYears).where(and(
+          eq(fiscalYears.branchId, branch.branchId),
+          eq(fiscalYears.status, "OPEN"),
+          lte(fiscalYears.startDate, input.paymentDate),
+          gte(fiscalYears.endDate, input.paymentDate),
+        )).for("update");
+        if (fiscalYearRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The payment date must fall within exactly one open fiscal year." });
+        }
+        const periodRows = await tx.select().from(accountingPeriods).where(and(
+          eq(accountingPeriods.fiscalYearId, fiscalYearRows[0].fiscalYearId),
+          eq(accountingPeriods.periodStatus, "OPEN"),
+          lte(accountingPeriods.startDate, input.paymentDate),
+          gte(accountingPeriods.endDate, input.paymentDate),
+        )).for("update");
+        if (periodRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The payment date must fall within exactly one open accounting period." });
+        }
+        const [payable] = await tx.select({ accountId: chartOfAccounts.accountId }).from(chartOfAccounts)
+          .where(and(
+            eq(chartOfAccounts.branchId, branch.branchId),
+            eq(chartOfAccounts.accountCode, "2000"),
+            eq(chartOfAccounts.accountType, "LIABILITY"),
+            eq(chartOfAccounts.status, 1),
+            isNull(chartOfAccounts.deletedAt),
+          )).for("update").limit(1);
+        if (!payable) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Configure the active Accounts Payable account (code 2000) before paying suppliers." });
+
+          const amount = centsToMoney(paymentAmount);
+          const [paymentResult] = await tx.insert(purchasePayments).values({
+            purchaseId: purchase.purchaseId,
+            financialAccountId: account.accountId,
+            paymentMethodId: method.paymentMethodId,
+            amount,
+            paymentDate: `${input.paymentDate} 00:00:00`,
+            referenceNumber: input.referenceNumber || null,
+            status: "COMPLETED",
+            paidBy: ctx.user.id,
+          });
+          const paymentId = Number((paymentResult as { insertId?: number }).insertId);
+          const [journalResult] = await tx.insert(journalEntries).values({
+          branchId: branch.branchId,
+          fiscalYearId: fiscalYearRows[0].fiscalYearId,
+          accountingPeriodId: periodRows[0].periodId,
+          journalNumber,
+          journalDate: input.paymentDate,
+          sourceType: "SUPPLIER_PAYMENT",
+          sourceId: paymentId,
+          description: `Supplier payment for ${purchase.purchaseInvoiceNumber}`,
+          postingStatus: "DRAFT",
+          createdBy: ctx.user.id,
+        });
+        const journalId = Number((journalResult as { insertId?: number }).insertId);
+        await tx.insert(journalLines).values([
+          { journalId, accountId: payable.accountId, contactId: supplier.contactId, debit: amount, credit: "0.00", description: `Invoice ${purchase.purchaseInvoiceNumber}` },
+          { journalId, accountId: account.glAccountId, contactId: supplier.contactId, debit: "0.00", credit: amount, description: `Payment ${input.referenceNumber ?? ""}`.trim() },
+        ]);
+        await tx.update(journalEntries).set({
+          postingStatus: "POSTED",
+          postedAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+        }).where(and(eq(journalEntries.journalId, journalId), eq(journalEntries.postingStatus, "DRAFT")));
+        await tx.update(purchasePayments).set({ journalId }).where(eq(purchasePayments.paymentId, paymentId));
+
+        const remainingDue = due - paymentAmount;
+        const newPaid = moneyToCents(purchase.paidAmount) + paymentAmount;
+        await tx.update(purchaseInvoices).set({
+          paidAmount: centsToMoney(newPaid),
+          dueAmount: centsToMoney(remainingDue),
+          paymentStatus: remainingDue === 0n ? "PAID" : "PARTIAL",
+        }).where(eq(purchaseInvoices.purchaseId, purchase.purchaseId));
+        await tx.update(financialAccounts).set({
+          currentBalance: centsToMoney(accountBalance - paymentAmount),
+        }).where(eq(financialAccounts.accountId, account.accountId));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "PAID_SUPPLIER",
+          moduleName: "purchases",
+          recordType: "purchase_payment",
+          recordId: String(purchase.purchaseId),
+          newValues: {
+            invoiceNumber: purchase.purchaseInvoiceNumber,
+            paymentAmount: amount,
+            remainingDue: centsToMoney(remainingDue),
+            journalNumber,
+          },
+        });
+        return {
+          paymentId,
+          journalNumber,
+          dueAmount: centsToMoney(remainingDue),
+          paymentStatus: remainingDue === 0n ? "PAID" as const : "PARTIAL" as const,
+        };
+      });
     }),
     options: erpProcedure("purchases", "create").query(async () => {
       const db = await requiredDb();

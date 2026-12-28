@@ -10,6 +10,8 @@ The central accounting engine owns official financial truth. Operational transac
 
 The Drizzle definitions and relations are maintained in `drizzle/schema.ts` and `drizzle/relations.ts`. The registered migration journal is the source of deployment order; `drizzle-kit generate` currently reports no schema drift.
 
+The Compose MySQL service enables `log_bin_trust_function_creators` so the application database user can install the balanced-journal enforcement triggers in migration `0008_balanced_journal_posting.sql` while binary logging is enabled. Keep the migration source controlled and restrict database access to the private Compose network.
+
 Every ERP procedure now requires both authentication and a permission for the active default branch. Permissions are resolved from an explicit user grant or an active role assignment scoped to that branch (a global role assignment also applies); an explicit user denial overrides grants. Users without a matching grant are denied. The trusted platform owner, resolved server-side as an application admin, retains the existing administrative bypass. The `Salesperson` seed role does not receive accounting access.
 
 Unexpected tRPC procedure failures return a generic user-facing message; internal logs include only a whitelisted error code and never the SQL statement, query parameters, or database message. Expected validation and authorization errors keep their specific safe messages.

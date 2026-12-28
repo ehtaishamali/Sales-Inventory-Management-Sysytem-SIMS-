@@ -38,6 +38,13 @@ services:
       MANUS_API_KEY: ${MANUS_API_KEY:-}
       MANUS_API_BROWSER_KEY: ${MANUS_API_BROWSER_KEY:-}
       OWNER_OPEN_ID: ${OWNER_OPEN_ID:-}
+      SIMS_PUBLIC_URL: ${SIMS_PUBLIC_URL:-}
+      SIMS_SMTP_HOST: ${SIMS_SMTP_HOST:-}
+      SIMS_SMTP_PORT: ${SIMS_SMTP_PORT:-}
+      SIMS_SMTP_SECURE: ${SIMS_SMTP_SECURE:-}
+      SIMS_SMTP_USER: ${SIMS_SMTP_USER:-}
+      SIMS_SMTP_PASSWORD: ${SIMS_SMTP_PASSWORD:-}
+      SIMS_EMAIL_FROM: ${SIMS_EMAIL_FROM:-}
     depends_on:
       db:
         condition: service_healthy

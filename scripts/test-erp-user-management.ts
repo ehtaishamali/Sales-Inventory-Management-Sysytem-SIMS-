@@ -29,7 +29,7 @@ try {
   );
   const adminId = Number((adminResult as { insertId: number }).insertId);
   const [userResult] = await pool.execute(
-    "INSERT INTO users (openId, name, email, role) VALUES ('management-operator', 'Management Operator', 'operator@example.com', 'user')",
+    "INSERT INTO users (openId, name, email, email_verified_at, role) VALUES ('management-operator', 'Management Operator', 'operator@example.com', NOW(), 'user')",
   );
   const operatorId = Number((userResult as { insertId: number }).insertId);
 
@@ -64,7 +64,8 @@ try {
       assignments: Array<{ roleId: number; roleName: string; branchId: number | null }>;
       authPasswordHash?: string;
     }>>;
-    createUser: (input: typeof registration) => Promise<{ id: number; email: string }>;
+    createUser: (input: typeof registration) => Promise<{ id: number; email: string; emailSent: boolean }>;
+    resendUserVerification: (input: { userId: number }) => Promise<{ sent: boolean }>;
     updateUserAccess: (input: { userId: number; roleId: number; branchId: number }) => Promise<{ success: true }>;
     setUserActive: (input: { userId: number; isActive: boolean }) => Promise<{ success: true }>;
   };
@@ -80,6 +81,11 @@ try {
     operatorUsers.createUser(registration),
     error => (error as { code?: string }).code === "FORBIDDEN",
     "Non-administrators must not register users.",
+  );
+  await assert.rejects(
+    operatorUsers.resendUserVerification({ userId: operatorId }),
+    error => (error as { code?: string }).code === "FORBIDDEN",
+    "Non-administrators must not resend account verification emails.",
   );
   await assert.rejects(
     operatorUsers.updateUserAccess({ userId: operatorId, roleId: Number(role.role_id), branchId: Number(branch.branch_id) }),
@@ -99,8 +105,9 @@ try {
 
   const created = await adminUsers.createUser(registration);
   assert.equal(created.email, "new.operator@example.com");
+  assert.equal(created.emailSent, false, "Missing SMTP configuration must be reported to the administrator.");
   const [[newUser]] = await pool.execute(
-    "SELECT id, openId, name, email, loginMethod, role, is_active, auth_password_hash FROM users WHERE id = ?",
+    "SELECT id, openId, name, email, email_verified_at, loginMethod, role, is_active, auth_password_hash FROM users WHERE id = ?",
     [created.id],
   );
   assert.deepEqual(
@@ -109,6 +116,19 @@ try {
   );
   assert.match(newUser.auth_password_hash, /^scrypt\$/);
   assert.notEqual(newUser.auth_password_hash, registration.password);
+  assert.equal(newUser.email_verified_at, null, "New administrator-managed accounts must await email verification.");
+  const [verificationTokens] = await pool.execute(
+    "SELECT token_hash, used_at FROM auth_action_tokens WHERE user_id = ? AND purpose = 'EMAIL_VERIFICATION'",
+    [created.id],
+  );
+  assert.equal(verificationTokens.length, 1);
+  assert.match(verificationTokens[0].token_hash, /^[a-f0-9]{64}$/);
+  assert.equal((await adminUsers.resendUserVerification({ userId: created.id })).sent, false);
+  const [activeVerificationTokens] = await pool.execute(
+    "SELECT token_hash FROM auth_action_tokens WHERE user_id = ? AND purpose = 'EMAIL_VERIFICATION' AND used_at IS NULL",
+    [created.id],
+  );
+  assert.equal(activeVerificationTokens.length, 1, "Resending a verification email invalidates the previous link.");
 
   await assert.rejects(
     adminUsers.createUser({ ...registration, email: "NEW.OPERATOR@example.com" }),
@@ -191,6 +211,15 @@ try {
       clearCookie: () => undefined,
     } as never,
   };
+  await assert.rejects(
+    appRouter.createCaller(loginContext).auth.login({
+      email: registration.email,
+      password: registration.password,
+    }),
+    error => (error as { code?: string }).code === "UNAUTHORIZED",
+    "New accounts must not sign in until their email address has been verified.",
+  );
+  await pool.execute("UPDATE users SET email_verified_at = NOW() WHERE id = ?", [created.id]);
   const loginResult = await appRouter.createCaller(loginContext).auth.login({
     email: registration.email,
     password: registration.password,

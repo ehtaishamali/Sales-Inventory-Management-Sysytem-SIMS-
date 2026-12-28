@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
+  authActionTokens,
   branches,
   accountingPeriods,
   auditLogs,
@@ -46,6 +47,8 @@ import { getDb } from "./db";
 import { adminProcedure, router } from "./_core/trpc";
 import { erpProcedure } from "./_core/erpAuthorization";
 import { hashPassword } from "./_core/passwords";
+import { authActionTokenTtlMs, createAuthActionToken } from "./_core/authActionTokens";
+import { sendAuthActionEmail } from "./_core/authEmail";
 
 const productInput = z.object({
   sku: z.string().trim().min(1).max(100),
@@ -2591,6 +2594,7 @@ export const erpRouter = router({
           id: users.id,
           name: users.name,
           email: users.email,
+          emailVerifiedAt: users.emailVerifiedAt,
           loginMethod: users.loginMethod,
           role: users.role,
           isActive: users.isActive,
@@ -2625,7 +2629,7 @@ export const erpRouter = router({
       const passwordHash = await hashPassword(input.password);
 
       try {
-        return await db.transaction(async tx => {
+        const created = await db.transaction(async tx => {
           const [role] = await tx.select({ roleId: roles.roleId, roleName: roles.roleName })
             .from(roles)
             .where(and(eq(roles.roleId, input.roleId), eq(roles.status, 1), isNull(roles.deletedAt)))
@@ -2662,6 +2666,13 @@ export const erpRouter = router({
             throw new Error("User registration did not return a valid identifier.");
           }
 
+          const verification = createAuthActionToken();
+          await tx.insert(authActionTokens).values({
+            userId,
+            purpose: "EMAIL_VERIFICATION",
+            tokenHash: verification.tokenHash,
+            expiresAt: new Date(Date.now() + authActionTokenTtlMs.EMAIL_VERIFICATION),
+          });
           await tx.insert(userRoles).values({
             userId,
             roleId: role.roleId,
@@ -2683,14 +2694,69 @@ export const erpRouter = router({
             },
           });
 
-          return { id: userId, email };
+          return { id: userId, email, name: input.name, token: verification.token };
         });
+        const emailSent = await sendAuthActionEmail({
+          purpose: "EMAIL_VERIFICATION",
+          email: created.email,
+          name: created.name,
+          token: created.token,
+        });
+        return { id: created.id, email: created.email, emailSent };
       } catch (error) {
         if (isDuplicateUserEmailError(error)) {
           throw new TRPCError({ code: "CONFLICT", message: "An account already uses this email address." });
         }
         throw error;
       }
+    }),
+    resendUserVerification: adminProcedure.input(z.object({
+      userId: z.number().int().positive(),
+    })).mutation(async ({ input }) => {
+      const db = await requiredDb();
+      const action = await db.transaction(async tx => {
+        const [user] = await tx.select({
+          id: users.id,
+          email: users.email,
+          name: users.name,
+          loginMethod: users.loginMethod,
+          isActive: users.isActive,
+          emailVerifiedAt: users.emailVerifiedAt,
+        })
+          .from(users).where(eq(users.id, input.userId)).limit(1).for("update");
+        if (!user || !user.email || user.loginMethod !== "local" || !user.isActive || user.emailVerifiedAt) return null;
+        const now = new Date();
+        await tx.delete(authActionTokens).where(and(
+          eq(authActionTokens.userId, user.id),
+          lt(authActionTokens.expiresAt, new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000)),
+        ));
+        const recentTokens = await tx.select({ id: authActionTokens.authActionTokenId })
+          .from(authActionTokens)
+          .where(and(
+            eq(authActionTokens.userId, user.id),
+            eq(authActionTokens.purpose, "EMAIL_VERIFICATION"),
+            gte(authActionTokens.createdAt, new Date(now.getTime() - 15 * 60 * 1000)),
+          ))
+          .limit(3);
+        if (recentTokens.length >= 3) return null;
+        await tx.update(authActionTokens).set({ usedAt: now }).where(and(
+          eq(authActionTokens.userId, user.id),
+          eq(authActionTokens.purpose, "EMAIL_VERIFICATION"),
+          isNull(authActionTokens.usedAt),
+        ));
+        const verification = createAuthActionToken();
+        await tx.insert(authActionTokens).values({
+          userId: user.id,
+          purpose: "EMAIL_VERIFICATION",
+          tokenHash: verification.tokenHash,
+          expiresAt: new Date(now.getTime() + authActionTokenTtlMs.EMAIL_VERIFICATION),
+        });
+        return { token: verification.token, email: user.email, name: user.name };
+      });
+      if (!action) return { sent: false as const };
+      return {
+        sent: await sendAuthActionEmail({ purpose: "EMAIL_VERIFICATION", ...action }),
+      };
     }),
     updateUserAccess: adminProcedure.input(z.object({
       userId: z.number().int().positive(),

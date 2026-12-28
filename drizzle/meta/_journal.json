@@ -85,6 +85,13 @@
       "when": 1798465626375,
       "tag": "0011_user_management",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "5",
+      "when": 1798468011514,
+      "tag": "0012_auth_actions",
+      "breakpoints": true
     }
   ]
 }

@@ -87,6 +87,10 @@ export default function Login() {
           <p className="mt-5 flex items-center justify-center gap-1.5 text-center text-xs text-slate-500">
             <LockKeyhole size={13} aria-hidden="true" /> Your session is protected with a secure HTTP-only cookie.
           </p>
+          <div className="mt-4 flex flex-wrap justify-center gap-x-4 gap-y-2 text-sm">
+            <button type="button" className="text-blue-700 underline-offset-2 hover:underline" onClick={() => setLocation("/forgot-password")}>Forgot password?</button>
+            <button type="button" className="text-blue-700 underline-offset-2 hover:underline" onClick={() => setLocation("/verify-email")}>Resend verification email</button>
+          </div>
         </form>
 
         <button

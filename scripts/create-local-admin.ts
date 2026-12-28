@@ -31,6 +31,7 @@ try {
     openId: `local_${randomUUID().replaceAll("-", "")}`,
     name,
     email,
+    emailVerifiedAt: new Date(),
     loginMethod: "local",
     role: "admin",
     authPasswordHash: await hashPassword(password),

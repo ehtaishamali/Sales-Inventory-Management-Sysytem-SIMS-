@@ -1367,6 +1367,7 @@ export const users = mysqlTable("users", {
 	openId: varchar({ length: 64 }).notNull(),
 	name: text(),
 	email: varchar({ length: 320 }),
+	emailVerifiedAt: datetime("email_verified_at", { mode: 'date'}),
 	loginMethod: varchar({ length: 64 }),
 	teamRole: varchar({ length: 64 }),
 	role: mysqlEnum(['user','admin']).default('user').notNull(),
@@ -1374,6 +1375,7 @@ export const users = mysqlTable("users", {
 	failedLoginAttempts: int("failed_login_attempts").default(0).notNull(),
 	lockedUntil: datetime("locked_until", { mode: 'date'}),
 	isActive: tinyint("is_active").default(1).notNull(),
+	authSessionVersion: int("auth_session_version", { unsigned: true }).default(0).notNull(),
 	createdAt: timestamp({ mode: 'date' }).default(sql`(now())`).notNull(),
 	updatedAt: timestamp({ mode: 'date' }).default(sql`(now())`).onUpdateNow().notNull(),
 	lastSignedIn: timestamp({ mode: 'date' }).default(sql`(now())`).notNull(),
@@ -1382,6 +1384,22 @@ export const users = mysqlTable("users", {
 	primaryKey({ columns: [table.id], name: "users_id"}),
 	unique("users_openId_unique").on(table.openId),
 	unique("uq_users_email").on(table.email),
+]);
+
+export const authActionTokens = mysqlTable("auth_action_tokens", {
+	authActionTokenId: bigint("auth_action_token_id", { mode: "number", unsigned: true }).autoincrement().notNull(),
+	userId: int("user_id").notNull(),
+	purpose: mysqlEnum(['EMAIL_VERIFICATION','PASSWORD_RESET']).notNull(),
+	tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+	expiresAt: datetime("expires_at", { mode: 'date'}).notNull(),
+	usedAt: datetime("used_at", { mode: 'date'}),
+	createdAt: timestamp("created_at", { mode: 'date' }).default(sql`(CURRENT_TIMESTAMP)`).notNull(),
+},
+(table) => [
+	primaryKey({ columns: [table.authActionTokenId], name: "auth_action_tokens_auth_action_token_id"}),
+	unique("uq_auth_action_tokens_hash").on(table.tokenHash),
+	index("idx_auth_action_tokens_user_purpose_date").on(table.userId, table.purpose, table.createdAt),
+	foreignKey({ columns: [table.userId], foreignColumns: [users.id], name: "fk_auth_action_tokens_user" }).onDelete("cascade"),
 ]);
 
 export const warehouses = mysqlTable("warehouses", {

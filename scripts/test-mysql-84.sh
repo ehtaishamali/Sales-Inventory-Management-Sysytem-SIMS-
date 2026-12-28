@@ -60,6 +60,8 @@ CREATE DATABASE sims_test_payments;
 CREATE DATABASE sims_test_finalization;
 CREATE DATABASE sims_test_fiscal_years;
 CREATE DATABASE sims_test_user_management;
+CREATE DATABASE sims_test_auth_actions;
+CREATE DATABASE sims_test_auth_migration;
 GRANT ALL PRIVILEGES ON sims_test_authorization.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_safe_errors.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_stock.* TO '$mysql_user'@'%';
@@ -69,12 +71,15 @@ GRANT ALL PRIVILEGES ON sims_test_payments.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_finalization.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_fiscal_years.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_user_management.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_auth_actions.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_auth_migration.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_stock.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_accounting.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_payments.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_finalization.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_fiscal_years.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_user_management.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_auth_actions.* TO '$mysql_user'@'%';
 "
 
 run_test() {
@@ -100,5 +105,6 @@ run_test sims_test_payments scripts/test-erp-payments.ts
 run_test sims_test_finalization scripts/test-erp-finalization.ts
 run_test sims_test_fiscal_years scripts/test-erp-fiscal-years.ts
 run_test sims_test_user_management scripts/test-erp-user-management.ts
+run_test sims_test_auth_actions scripts/test-erp-auth-actions.ts
 
 echo "All SIMS MySQL 8.4 integration tests passed."

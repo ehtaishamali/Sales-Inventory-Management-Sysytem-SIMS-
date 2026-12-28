@@ -22,6 +22,7 @@ export type SessionPayload = {
   openId: string;
   appId: string;
   name: string;
+  authSessionVersion?: number;
 };
 
 function publicUser(user: User): AuthenticatedUser {
@@ -376,13 +377,14 @@ export class SDKServer {
    */
   async createSessionToken(
     openId: string,
-    options: { expiresInMs?: number; name?: string } = {}
+    options: { expiresInMs?: number; name?: string; authSessionVersion?: number } = {}
   ): Promise<string> {
     return this.signSession(
       {
         openId,
         appId: ENV.appId,
         name: options.name || "",
+        authSessionVersion: options.authSessionVersion,
       },
       options
     );
@@ -401,6 +403,7 @@ export class SDKServer {
       openId: payload.openId,
       appId: payload.appId,
       name: payload.name,
+      ...(payload.authSessionVersion === undefined ? {} : { authSessionVersion: payload.authSessionVersion }),
     })
       .setProtectedHeader({ alg: "HS256", typ: "JWT" })
       .setIssuedAt(Math.floor(issuedAt / 1000))
@@ -410,7 +413,7 @@ export class SDKServer {
 
   async verifySession(
     cookieValue: string | undefined | null
-  ): Promise<{ openId: string; appId: string; name: string } | null> {
+  ): Promise<{ openId: string; appId: string; name: string; authSessionVersion?: number } | null> {
     if (!cookieValue) {
       console.warn("[Auth] Missing session cookie");
       return null;
@@ -421,12 +424,14 @@ export class SDKServer {
       const { payload } = await jwtVerify(cookieValue, secretKey, {
         algorithms: ["HS256"],
       });
-      const { openId, appId, name } = payload as Record<string, unknown>;
+      const { openId, appId, name, authSessionVersion } = payload as Record<string, unknown>;
 
       if (
         !isNonEmptyString(openId) ||
         (!isNonEmptyString(appId) || appId !== ENV.appId) ||
-        typeof name !== "string"
+        typeof name !== "string" ||
+        (authSessionVersion !== undefined &&
+          (typeof authSessionVersion !== "number" || !Number.isSafeInteger(authSessionVersion) || authSessionVersion < 0))
       ) {
         console.warn("[Auth] Session payload missing required fields");
         return null;
@@ -436,6 +441,7 @@ export class SDKServer {
         openId,
         appId,
         name,
+        ...(typeof authSessionVersion === "number" ? { authSessionVersion } : {}),
       };
     } catch (error) {
       console.warn(`[Auth] Session verification failed (${classifyAuthError(error)})`);
@@ -569,6 +575,9 @@ export class SDKServer {
       await state.inFlight;
     }
     if (user.loginMethod === "local") {
+      if ((session.authSessionVersion ?? 0) !== user.authSessionVersion) {
+        throw ForbiddenError("Session expired after password change");
+      }
       await db.upsertUser({ openId: sessionUserId, lastSignedIn: signedInAt });
       return { ...publicUser(user), teamRole: null };
     }
@@ -618,7 +627,7 @@ export class SDKServer {
 const CRON_OPEN_ID_PREFIX = "cron_";
 
 /** Result of `sdk.authenticateRequest`. Cron callbacks set `isCron=true` and `taskUid`; see `the Webdev skill references/scheduled-work.md`. */
-export type AuthenticatedUser = Omit<User, "authPasswordHash" | "failedLoginAttempts" | "lockedUntil" | "isActive"> & {
+export type AuthenticatedUser = Omit<User, "authPasswordHash" | "failedLoginAttempts" | "lockedUntil" | "isActive" | "emailVerifiedAt" | "authSessionVersion"> & {
   taskUid?: string;
   isCron?: boolean;
 };

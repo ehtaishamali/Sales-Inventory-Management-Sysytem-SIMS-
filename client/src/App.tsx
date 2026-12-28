@@ -6,6 +6,7 @@ import ErrorBoundary from "./components/ErrorBoundary";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import Home from "./pages/Home";
 import Login from "./pages/Login";
+import AuthAction from "./pages/AuthAction";
 
 // NOTE: About pages
 // - When the app has many pages, lazy-load them instead of importing each one above:
@@ -18,6 +19,9 @@ function Router() {
   return (
     <Switch>
       <Route path={"/login"} component={Login} />
+      <Route path={"/forgot-password"} component={() => <AuthAction mode="forgot-password" />} />
+      <Route path={"/verify-email"} component={() => <AuthAction mode="verify-email" />} />
+      <Route path={"/reset-password"} component={() => <AuthAction mode="reset-password" />} />
       <Route path={"/"} component={Home} />
       <Route path={"/inventory"} component={Home} />
       <Route path={"/sales"} component={Home} />

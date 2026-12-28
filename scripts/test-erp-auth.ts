@@ -43,12 +43,13 @@ try {
   assert.notEqual(repeatedSetup.status, 0);
   assert.match(repeatedSetup.stderr, /Refusing to replace or take over that account/);
   const [adminRows] = await pool.query(
-    "SELECT id, auth_password_hash FROM users WHERE email = 'auth-test@example.com'",
+    "SELECT id, auth_password_hash, email_verified_at FROM users WHERE email = 'auth-test@example.com'",
   );
   assert.equal(adminRows.length, 1);
   const userId = Number(adminRows[0].id);
   assert.match(adminRows[0].auth_password_hash, /^scrypt\$/);
   assert.notEqual(adminRows[0].auth_password_hash, password);
+  assert.ok(adminRows[0].email_verified_at, "Trusted CLI-provisioned administrators must be able to sign in before SMTP is configured.");
   const cookies: Array<{ name: string; value: string; options: Record<string, unknown> }> = [];
   const clearedCookies: Array<{ name: string; options: Record<string, unknown> }> = [];
   const ctx = {

@@ -246,7 +246,8 @@ export default function Home() {
   });
   const managedUserCreate = trpc.erp.administration.createUser.useMutation({
     onSuccess: async result => {
-      toast.success(`User account created for ${result.email}`);
+      if (result.emailSent) toast.success(`User account created and verification email sent to ${result.email}`);
+      else toast.warning(`User account created for ${result.email}, but the verification email was not sent. Check SMTP configuration and resend it below.`);
       setManagedUserName("");
       setManagedUserEmail("");
       setManagedUserPassword("");
@@ -254,6 +255,14 @@ export default function Home() {
         utils.erp.administration.overview.invalidate(),
         utils.erp.administration.users.invalidate(),
       ]);
+    },
+    onError: error => toast.error(error.message),
+  });
+  const managedUserVerificationResend = trpc.erp.administration.resendUserVerification.useMutation({
+    onSuccess: async result => {
+      if (result.sent) toast.success("Verification email sent");
+      else toast.error("Verification email was not sent. Check SMTP configuration or wait before retrying.");
+      await utils.erp.administration.users.invalidate();
     },
     onError: error => toast.error(error.message),
   });
@@ -776,7 +785,7 @@ export default function Home() {
                   <div className="role-list">{(administration.data?.roles ?? []).map(role => <span className="status-badge" key={role.roleId}>{role.roleName}</span>)}</div>
                   <PanelTitle title="Users and access" subtitle="Public registration is disabled. New accounts are created by an administrator." />
                   <form className="record-form p-5" onSubmit={submitManagedUser}>
-                    <p className="text-sm text-slate-600">Set an initial password of at least 12 characters and share it with the user through a secure channel. Passwords are never shown again or written to audit logs.</p>
+                    <p className="text-sm text-slate-600">New accounts must verify their email before signing in. Share the initial password through a secure channel. Passwords and verification links are never written to audit logs.</p>
                     <label>Full name<input value={managedUserName} onChange={event => setManagedUserName(event.target.value)} maxLength={200} required /></label>
                     <label>Email address<input type="email" autoComplete="off" value={managedUserEmail} onChange={event => setManagedUserEmail(event.target.value)} maxLength={320} required /></label>
                     <label>Initial password<input type="password" autoComplete="new-password" value={managedUserPassword} onChange={event => setManagedUserPassword(event.target.value)} minLength={12} maxLength={256} required /></label>
@@ -797,7 +806,7 @@ export default function Home() {
                   <DataTable headers={["USER", "EMAIL", "SIGN-IN", "SIMS ROLE / BRANCH", "STATUS", "LAST SIGN-IN", "ACTIONS"]} empty="No user accounts found.">
                     {(administrationUsers.data ?? []).map(user => <tr key={user.id}>
                       <td className="strong-cell">{user.name || "Unnamed user"}</td>
-                      <td>{user.email || "—"}</td>
+                      <td>{user.email || "—"}{user.email && <small className="record-detail">{user.emailVerifiedAt ? "Email verified" : "Email not verified"}</small>}</td>
                       <td>{user.loginMethod || "—"}</td>
                       <td>{user.role === "admin"
                         ? "Full application administrator"
@@ -820,6 +829,9 @@ export default function Home() {
                               userId: user.id,
                               isActive: !user.isActive,
                             })}>{user.isActive ? "Deactivate" : "Reactivate"}</button>
+                            {!user.emailVerifiedAt && user.loginMethod === "local" && <button type="button" className="button button-secondary" disabled={managedUserVerificationResend.isPending} onClick={() => managedUserVerificationResend.mutate({
+                              userId: user.id,
+                            })}>Resend verification</button>}
                           </>}
                       </div></td>
                     </tr>)}

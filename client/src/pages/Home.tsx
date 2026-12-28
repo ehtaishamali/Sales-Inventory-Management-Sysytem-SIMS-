@@ -53,6 +53,7 @@ const routeToModule = (path: string): ModuleKey => modules.find(module => module
 type JournalLineDraft = { accountId: string; debit: string; credit: string; description: string };
 const emptyJournalLine = (): JournalLineDraft => ({ accountId: "", debit: "0.00", credit: "0.00", description: "" });
 type PaymentTarget = { type: "customer" | "supplier"; id: number; invoiceNumber: string; contactName: string; dueAmount: string };
+type FinalizeTarget = { type: "sale" | "purchase"; id: number; invoiceNumber: string; contactName: string };
 
 export default function Home() {
   const [location, setLocation] = useLocation();
@@ -73,9 +74,11 @@ export default function Home() {
   const sales = trpc.erp.sales.list.useQuery({ search: search || undefined }, { enabled: signedIn && (active === "sales" || active === "dashboard") });
   const saleOptions = trpc.erp.sales.options.useQuery(undefined, { enabled: signedIn && active === "sales" });
   const salesPaymentOptions = trpc.erp.sales.paymentOptions.useQuery(undefined, { enabled: signedIn && active === "sales" });
+  const salesFinalizationOptions = trpc.erp.sales.finalizationOptions.useQuery(undefined, { enabled: signedIn && active === "sales" });
   const purchases = trpc.erp.purchases.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "purchases" });
   const purchaseOptions = trpc.erp.purchases.options.useQuery(undefined, { enabled: signedIn && active === "purchases" });
   const purchasePaymentOptions = trpc.erp.purchases.paymentOptions.useQuery(undefined, { enabled: signedIn && active === "purchases" });
+  const purchaseFinalizationOptions = trpc.erp.purchases.finalizationOptions.useQuery(undefined, { enabled: signedIn && active === "purchases" });
   const expenses = trpc.erp.expenses.list.useQuery({ search: search || undefined }, { enabled: signedIn && active === "expenses" });
   const expenseOptions = trpc.erp.expenses.options.useQuery(undefined, { enabled: signedIn && active === "expenses" });
   const dayBook = trpc.erp.dayBook.list.useQuery(undefined, { enabled: signedIn && active === "day-book" });
@@ -90,6 +93,8 @@ export default function Home() {
   const [reversalDate, setReversalDate] = useState(localDateInput);
   const [reversalDescription, setReversalDescription] = useState("");
   const [paymentTarget, setPaymentTarget] = useState<PaymentTarget | null>(null);
+  const [finalizingDocument, setFinalizingDocument] = useState<FinalizeTarget | null>(null);
+  const [finalizationDate, setFinalizationDate] = useState(localDateInput);
   const [paymentAmount, setPaymentAmount] = useState("");
   const [paymentDate, setPaymentDate] = useState(localDateInput);
   const [paymentAccountId, setPaymentAccountId] = useState("");
@@ -157,6 +162,31 @@ export default function Home() {
         utils.erp.dayBook.list.invalidate(),
         utils.erp.dashboard.summary.invalidate(),
       ]);
+    },
+  });
+  const invalidateFinalizedDocument = async () => {
+    await Promise.all([
+      utils.erp.sales.list.invalidate(),
+      utils.erp.purchases.list.invalidate(),
+      utils.erp.inventory.list.invalidate(),
+      utils.erp.accounting.journals.invalidate(),
+      utils.erp.accounting.trialBalance.invalidate(),
+      utils.erp.dayBook.list.invalidate(),
+      utils.erp.dashboard.summary.invalidate(),
+    ]);
+  };
+  const saleFinalize = trpc.erp.sales.finalize.useMutation({
+    onSuccess: async result => {
+      toast.success(`Sales invoice finalized · ${result.journalNumber}`);
+      setFinalizingDocument(null);
+      await invalidateFinalizedDocument();
+    },
+  });
+  const purchaseFinalize = trpc.erp.purchases.finalize.useMutation({
+    onSuccess: async result => {
+      toast.success(`Purchase invoice finalized · ${result.journalNumber}`);
+      setFinalizingDocument(null);
+      await invalidateFinalizedDocument();
     },
   });
   const journalPost = trpc.erp.accounting.postJournal.useMutation({
@@ -274,6 +304,23 @@ export default function Home() {
       receiveCustomerPayment.mutate({ ...values, saleId: paymentTarget.id });
     } else {
       paySupplier.mutate({ ...values, purchaseId: paymentTarget.id });
+    }
+  };
+  const activeFinalizationOptions = finalizingDocument?.type === "sale"
+    ? salesFinalizationOptions.data
+    : purchaseFinalizationOptions.data;
+  const finalizationPending = saleFinalize.isPending || purchaseFinalize.isPending;
+  const finalizationDateValid = activeFinalizationOptions?.periods.some(period =>
+    period.startDate <= finalizationDate && period.endDate >= finalizationDate,
+  ) ?? false;
+  const finalizationError = finalizingDocument?.type === "sale" ? saleFinalize.error : purchaseFinalize.error;
+  const submitFinalization = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!finalizingDocument || !finalizationDateValid) return;
+    if (finalizingDocument.type === "sale") {
+      saleFinalize.mutate({ saleId: finalizingDocument.id, saleDate: finalizationDate });
+    } else {
+      purchaseFinalize.mutate({ purchaseId: finalizingDocument.id, purchaseDate: finalizationDate });
     }
   };
 
@@ -410,22 +457,38 @@ export default function Home() {
               <PanelTitle title="Sales invoices" subtitle="New invoices are saved as drafts and do not change stock or accounting balances." />
               {salesPaymentOptions.error?.data?.code === "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Your role can view invoices but cannot receive payments.</p>}
               {salesPaymentOptions.isError && salesPaymentOptions.error?.data?.code !== "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-red-700" role="alert">Payment options unavailable: {salesPaymentOptions.error.message}</p>}
-              <DataTable headers={["INVOICE", "CUSTOMER", "DATE", "TOTAL", "PAID", "DUE", "STATUS", "PAYMENT"]} empty="No sales invoices found.">
+              {salesFinalizationOptions.isLoading && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Loading finalization options…</p>}
+              {salesFinalizationOptions.error?.data?.code === "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Your role can view invoices but cannot finalize sales.</p>}
+              {salesFinalizationOptions.isError && salesFinalizationOptions.error?.data?.code !== "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-red-700" role="alert">Finalization options unavailable: {salesFinalizationOptions.error.message}</p>}
+              {salesFinalizationOptions.data?.periods.length === 0 && <p className="px-4 pb-3 text-sm text-amber-800" role="status">Open a fiscal year and accounting period before finalizing sales invoices.</p>}
+              <DataTable headers={["INVOICE", "CUSTOMER", "DATE", "TOTAL", "PAID", "DUE", "STATUS", "ACTIONS"]} empty="No sales invoices found.">
                 {(sales.data ?? []).map(row => <tr key={row.saleId}>
                   <td className="strong-cell">{row.invoiceNumber}</td><td>{row.customerName || "Walk-in customer"}</td><td>{dateText(row.saleDate)}</td>
                   <td>{money(row.grandTotal)}</td><td>{money(row.paidAmount)}</td><td>{money(row.dueAmount)}</td><td><StatusBadge status={row.saleStatus} /></td>
-                  <td>{row.saleStatus === "FINALIZED" && Number(row.dueAmount) > 0 && salesPaymentOptions.data
-                    ? <button type="button" className="button button-secondary" onClick={() => {
-                      setPaymentTarget({ type: "customer", id: row.saleId, invoiceNumber: row.invoiceNumber, contactName: row.customerName || "Customer", dueAmount: row.dueAmount });
-                      setPaymentAmount(row.dueAmount);
-                      setPaymentDate(localDateInput());
-                      setPaymentAccountId(String(salesPaymentOptions.data.accounts[0]?.accountId ?? ""));
-                      setPaymentMethodId(String(salesPaymentOptions.data.methods[0]?.paymentMethodId ?? ""));
-                      setPaymentReference("");
-                      receiveCustomerPayment.reset();
-                      paySupplier.reset();
-                    }}>Receive</button>
-                    : "—"}</td>
+                  <td><div className="flex flex-wrap gap-2">
+                    {row.saleStatus === "DRAFT" && salesFinalizationOptions.data?.periods.length
+                      ? <button type="button" className="button button-primary" onClick={() => {
+                        setFinalizationDate(localDateInput());
+                        setFinalizingDocument({ type: "sale", id: row.saleId, invoiceNumber: row.invoiceNumber, contactName: row.customerName || "Walk-in customer" });
+                        saleFinalize.reset();
+                        purchaseFinalize.reset();
+                      }}>Finalize</button>
+                      : null}
+                    {row.saleStatus === "FINALIZED" && Number(row.dueAmount) > 0 && salesPaymentOptions.data
+                      ? <button type="button" className="button button-secondary" onClick={() => {
+                        setPaymentTarget({ type: "customer", id: row.saleId, invoiceNumber: row.invoiceNumber, contactName: row.customerName || "Customer", dueAmount: row.dueAmount });
+                        setPaymentAmount(row.dueAmount);
+                        setPaymentDate(localDateInput());
+                        setPaymentAccountId(String(salesPaymentOptions.data.accounts[0]?.accountId ?? ""));
+                        setPaymentMethodId(String(salesPaymentOptions.data.methods[0]?.paymentMethodId ?? ""));
+                        setPaymentReference("");
+                        receiveCustomerPayment.reset();
+                        paySupplier.reset();
+                      }}>Receive</button>
+                      : null}
+                    {row.saleStatus === "DRAFT" && !salesFinalizationOptions.data?.periods.length ? "—" : null}
+                    {row.saleStatus !== "DRAFT" && !(row.saleStatus === "FINALIZED" && Number(row.dueAmount) > 0 && salesPaymentOptions.data) ? "—" : null}
+                  </div></td>
                 </tr>)}
               </DataTable>
             </section>
@@ -435,22 +498,38 @@ export default function Home() {
               <PanelTitle title="Purchase invoices" subtitle="Draft invoices are recorded without updating stock or payables." />
               {purchasePaymentOptions.error?.data?.code === "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Your role can view invoices but cannot make supplier payments.</p>}
               {purchasePaymentOptions.isError && purchasePaymentOptions.error?.data?.code !== "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-red-700" role="alert">Payment options unavailable: {purchasePaymentOptions.error.message}</p>}
-              <DataTable headers={["INVOICE", "SUPPLIER", "DATE", "TOTAL", "PAID", "DUE", "STATUS", "PAYMENT"]} empty="No purchase invoices found.">
+              {purchaseFinalizationOptions.isLoading && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Loading finalization options…</p>}
+              {purchaseFinalizationOptions.error?.data?.code === "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-slate-600" role="status">Your role can view invoices but cannot finalize purchases.</p>}
+              {purchaseFinalizationOptions.isError && purchaseFinalizationOptions.error?.data?.code !== "FORBIDDEN" && <p className="px-4 pb-3 text-sm text-red-700" role="alert">Finalization options unavailable: {purchaseFinalizationOptions.error.message}</p>}
+              {purchaseFinalizationOptions.data?.periods.length === 0 && <p className="px-4 pb-3 text-sm text-amber-800" role="status">Open a fiscal year and accounting period before finalizing purchase invoices.</p>}
+              <DataTable headers={["INVOICE", "SUPPLIER", "DATE", "TOTAL", "PAID", "DUE", "STATUS", "ACTIONS"]} empty="No purchase invoices found.">
                 {(purchases.data ?? []).map(row => <tr key={row.purchaseId}>
                   <td className="strong-cell">{row.invoiceNumber}</td><td>{row.supplierName}</td><td>{dateText(row.purchaseDate)}</td>
                   <td>{money(row.grandTotal)}</td><td>{money(row.paidAmount)}</td><td>{money(row.dueAmount)}</td><td><StatusBadge status={row.purchaseStatus} /></td>
-                  <td>{row.purchaseStatus === "FINALIZED" && Number(row.dueAmount) > 0 && purchasePaymentOptions.data
-                    ? <button type="button" className="button button-secondary" onClick={() => {
-                      setPaymentTarget({ type: "supplier", id: row.purchaseId, invoiceNumber: row.invoiceNumber, contactName: row.supplierName, dueAmount: row.dueAmount });
-                      setPaymentAmount(row.dueAmount);
-                      setPaymentDate(localDateInput());
-                      setPaymentAccountId(String(purchasePaymentOptions.data.accounts[0]?.accountId ?? ""));
-                      setPaymentMethodId(String(purchasePaymentOptions.data.methods[0]?.paymentMethodId ?? ""));
-                      setPaymentReference("");
-                      receiveCustomerPayment.reset();
-                      paySupplier.reset();
-                    }}>Pay supplier</button>
-                    : "—"}</td>
+                  <td><div className="flex flex-wrap gap-2">
+                    {row.purchaseStatus === "DRAFT" && purchaseFinalizationOptions.data?.periods.length
+                      ? <button type="button" className="button button-primary" onClick={() => {
+                        setFinalizationDate(localDateInput());
+                        setFinalizingDocument({ type: "purchase", id: row.purchaseId, invoiceNumber: row.invoiceNumber, contactName: row.supplierName });
+                        saleFinalize.reset();
+                        purchaseFinalize.reset();
+                      }}>Finalize</button>
+                      : null}
+                    {row.purchaseStatus === "FINALIZED" && Number(row.dueAmount) > 0 && purchasePaymentOptions.data
+                      ? <button type="button" className="button button-secondary" onClick={() => {
+                        setPaymentTarget({ type: "supplier", id: row.purchaseId, invoiceNumber: row.invoiceNumber, contactName: row.supplierName, dueAmount: row.dueAmount });
+                        setPaymentAmount(row.dueAmount);
+                        setPaymentDate(localDateInput());
+                        setPaymentAccountId(String(purchasePaymentOptions.data.accounts[0]?.accountId ?? ""));
+                        setPaymentMethodId(String(purchasePaymentOptions.data.methods[0]?.paymentMethodId ?? ""));
+                        setPaymentReference("");
+                        receiveCustomerPayment.reset();
+                        paySupplier.reset();
+                      }}>Pay supplier</button>
+                      : null}
+                    {row.purchaseStatus === "DRAFT" && !purchaseFinalizationOptions.data?.periods.length ? "—" : null}
+                    {row.purchaseStatus !== "DRAFT" && !(row.purchaseStatus === "FINALIZED" && Number(row.dueAmount) > 0 && purchasePaymentOptions.data) ? "—" : null}
+                  </div></td>
                 </tr>)}
               </DataTable>
             </section>
@@ -633,6 +712,28 @@ export default function Home() {
                 <Plus size={16} />Save {info.singular}
               </button></div>
           </form>
+        </section>
+      </div>}
+      {finalizingDocument && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !finalizationPending) setFinalizingDocument(null); }}>
+        <section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="finalize-document-title">
+          <div className="modal-header"><div><div className="eyebrow">{finalizingDocument.type === "sale" ? "SALES POSTING" : "PURCHASE POSTING"}</div>
+            <h2 id="finalize-document-title">Finalize {finalizingDocument.type === "sale" ? "sales" : "purchase"} invoice</h2>
+            <p>{finalizingDocument.invoiceNumber} · {finalizingDocument.contactName}<br />Finalization posts stock and accounting together. This cannot be undone by editing the invoice.</p></div>
+            <button className="icon-button" onClick={() => setFinalizingDocument(null)} aria-label="Close finalization dialog" disabled={finalizationPending}><X size={18} /></button>
+          </div>
+          {!activeFinalizationOptions
+            ? <div className="table-empty" role="alert"><b>Finalization options unavailable</b><small>Your permission or accounting-period data is not available. Return to the invoice list and try again.</small></div>
+            : activeFinalizationOptions.periods.length === 0
+              ? <div className="table-empty" role="alert"><b>No open accounting period</b><small>Open a fiscal year and accounting period before finalizing invoices.</small></div>
+              : <form className="record-form" onSubmit={submitFinalization}>
+                <label>Posting date<input type="date" value={finalizationDate} onChange={event => setFinalizationDate(event.target.value)} required /></label>
+                {!finalizationDateValid && <p className="text-sm text-amber-800" role="status">Choose a date in an open accounting period: {activeFinalizationOptions.periods.map(period => `${period.yearName} ${period.periodName} (${period.startDate} – ${period.endDate})`).join("; ")}.</p>}
+                {finalizationError && <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800" role="alert">{finalizationError.message}</p>}
+                <div className="modal-actions"><button type="button" className="button button-secondary" onClick={() => setFinalizingDocument(null)} disabled={finalizationPending}>Cancel</button>
+                  <button type="submit" className="button button-primary" disabled={finalizationPending || !finalizationDateValid}>
+                    {finalizationPending ? "Posting invoice…" : "Post invoice"}
+                  </button></div>
+              </form>}
         </section>
       </div>}
       {paymentTarget && <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !paymentPending) setPaymentTarget(null); }}>

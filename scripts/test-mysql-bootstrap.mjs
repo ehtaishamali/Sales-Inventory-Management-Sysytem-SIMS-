@@ -37,7 +37,7 @@ async function readSeedCounts() {
 const expectedSeedCounts = {
   defaultBranches: 1,
   roles: 5,
-  permissions: 20,
+  permissions: 22,
   paymentMethods: 5,
   units: 5,
   inventoryCategories: 3,

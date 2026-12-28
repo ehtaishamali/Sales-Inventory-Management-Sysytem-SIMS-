@@ -57,15 +57,18 @@ CREATE DATABASE sims_test_stock;
 CREATE DATABASE sims_test_authentication;
 CREATE DATABASE sims_test_accounting;
 CREATE DATABASE sims_test_payments;
+CREATE DATABASE sims_test_finalization;
 GRANT ALL PRIVILEGES ON sims_test_authorization.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_safe_errors.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_stock.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_authentication.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_accounting.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_payments.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_finalization.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_stock.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_accounting.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_payments.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_finalization.* TO '$mysql_user'@'%';
 "
 
 run_test() {
@@ -88,5 +91,6 @@ run_test sims_test_stock scripts/test-erp-stock.ts
 run_test sims_test_authentication scripts/test-erp-auth.ts
 run_test sims_test_accounting scripts/test-erp-accounting.ts
 run_test sims_test_payments scripts/test-erp-payments.ts
+run_test sims_test_finalization scripts/test-erp-finalization.ts
 
 echo "All SIMS MySQL 8.4 integration tests passed."

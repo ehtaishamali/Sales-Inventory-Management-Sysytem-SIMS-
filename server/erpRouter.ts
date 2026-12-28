@@ -69,7 +69,8 @@ const contactInput = z.object({
 
 const documentLines = z.array(z.object({
   productId: z.number().int().positive(),
-  quantity: z.number().finite().positive().max(999999),
+  quantity: z.number().finite().positive().max(999999)
+    .refine(value => Math.abs(value * 1000 - Math.round(value * 1000)) < 0.000001, "Quantity may have at most 3 decimal places."),
 })).min(1).max(100);
 
 const expenseInput = z.object({
@@ -259,6 +260,19 @@ function milliToQuantity(value: bigint) {
   return `${negative ? "-" : ""}${whole}.${fraction}`;
 }
 
+function mergeDocumentLines(lines: { productId: number; quantity: number }[]) {
+  const grouped = new Map<number, bigint>();
+  for (const line of lines) {
+    const quantity = quantityToMilli(line.quantity.toFixed(3));
+    grouped.set(line.productId, (grouped.get(line.productId) ?? 0n) + quantity);
+  }
+  return [...grouped].map(([productId, quantity]) => ({ productId, quantity: milliToQuantity(quantity), quantityMilli: quantity }));
+}
+
+function multiplyCentsByMilli(cents: bigint, quantityMilli: bigint) {
+  return (cents * quantityMilli + 500n) / 1000n;
+}
+
 async function requiredDb() {
   const db = await getDb();
   if (!db) throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "Business database is unavailable." });
@@ -272,6 +286,22 @@ async function getDefaultBranch(db: Awaited<ReturnType<typeof requiredDb>>) {
     throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Set up an active default branch before using ERP modules." });
   }
   return branch;
+}
+
+async function getOpenAccountingPeriods(db: Awaited<ReturnType<typeof requiredDb>>, branchId: number) {
+  return db.select({
+    yearName: fiscalYears.yearName,
+    periodName: accountingPeriods.periodName,
+    startDate: accountingPeriods.startDate,
+    endDate: accountingPeriods.endDate,
+  }).from(accountingPeriods)
+    .innerJoin(fiscalYears, eq(accountingPeriods.fiscalYearId, fiscalYears.fiscalYearId))
+    .where(and(
+      eq(fiscalYears.branchId, branchId),
+      eq(fiscalYears.status, "OPEN"),
+      eq(accountingPeriods.periodStatus, "OPEN"),
+    ))
+    .orderBy(asc(accountingPeriods.startDate));
 }
 
 async function getDefaultWarehouse(db: Awaited<ReturnType<typeof requiredDb>>, branchId: number) {
@@ -1097,6 +1127,11 @@ export const erpRouter = router({
   }),
 
   sales: router({
+    finalizationOptions: erpProcedure("sales", "finalize").query(async () => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      return { periods: await getOpenAccountingPeriods(db, branch.branchId) };
+    }),
     paymentOptions: erpProcedure("sales", "receive_payment").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
@@ -1123,6 +1158,235 @@ export const erpRouter = router({
           .orderBy(asc(paymentMethods.methodName)),
       ]);
       return { accounts, methods };
+    }),
+    finalize: erpProcedure("sales", "finalize").input(z.object({
+      saleId: z.number().int().positive(),
+      saleDate: z.string().date(),
+    })).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const journalNumber = reference("JRN");
+
+      return db.transaction(async tx => {
+        const [sale] = await tx.select().from(sales).where(and(
+          eq(sales.saleId, input.saleId),
+          eq(sales.branchId, branch.branchId),
+          isNull(sales.deletedAt),
+        )).for("update").limit(1);
+        if (!sale) throw new TRPCError({ code: "NOT_FOUND", message: "Sales invoice was not found in the active branch." });
+        if (sale.saleStatus !== "DRAFT" || sale.journalId) {
+          throw new TRPCError({ code: "CONFLICT", message: "Only an unposted sales draft can be finalized." });
+        }
+        const items = await tx.select({
+          saleItemId: saleItems.saleItemId,
+          productId: saleItems.productId,
+          variantId: saleItems.variantId,
+          quantity: saleItems.quantity,
+          unitPrice: saleItems.unitPrice,
+          costPriceSnapshot: saleItems.costPriceSnapshot,
+        }).from(saleItems).where(eq(saleItems.saleId, sale.saleId)).orderBy(asc(saleItems.saleItemId)).for("update");
+        if (!items.length) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A sales invoice must contain at least one line before finalization." });
+
+        const fiscalYearRows = await tx.select().from(fiscalYears).where(and(
+          eq(fiscalYears.branchId, branch.branchId),
+          eq(fiscalYears.status, "OPEN"),
+          lte(fiscalYears.startDate, input.saleDate),
+          gte(fiscalYears.endDate, input.saleDate),
+        )).for("update");
+        if (fiscalYearRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The sale date must fall within exactly one open fiscal year." });
+        }
+        const periodRows = await tx.select().from(accountingPeriods).where(and(
+          eq(accountingPeriods.fiscalYearId, fiscalYearRows[0].fiscalYearId),
+          eq(accountingPeriods.periodStatus, "OPEN"),
+          lte(accountingPeriods.startDate, input.saleDate),
+          gte(accountingPeriods.endDate, input.saleDate),
+        )).for("update");
+        if (periodRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The sale date must fall within exactly one open accounting period." });
+        }
+
+        let customerContactId: number | null = null;
+        if (sale.customerId !== null) {
+          const [customer] = await tx.select({
+            customerId: customerProfiles.customerId,
+            creditLimit: customerProfiles.creditLimit,
+            contactId: contacts.contactId,
+          }).from(customerProfiles).innerJoin(contacts, eq(customerProfiles.contactId, contacts.contactId))
+            .where(and(
+              eq(customerProfiles.customerId, sale.customerId),
+              eq(contacts.branchId, branch.branchId),
+              eq(contacts.status, 1),
+              isNull(contacts.deletedAt),
+            )).for("update").limit(1);
+          if (!customer) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The selected customer is unavailable in the active branch." });
+          customerContactId = customer.contactId;
+          const [outstanding] = await tx.select({
+            amount: sql<string>`coalesce(sum(${sales.dueAmount}), 0)`,
+          }).from(sales).where(and(
+            eq(sales.customerId, customer.customerId),
+            eq(sales.branchId, branch.branchId),
+            eq(sales.saleStatus, "FINALIZED"),
+          ));
+          const creditLimit = moneyToCents(customer.creditLimit);
+          const exposure = moneyToCents(outstanding.amount) + moneyToCents(sale.grandTotal);
+          if (creditLimit > 0n && exposure > creditLimit) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `Finalizing this invoice would exceed the customer's credit limit of ${centsToMoney(creditLimit)}.`,
+            });
+          }
+        }
+
+        const grouped = new Map<string, {
+          productId: number;
+          variantId: number | null;
+          quantityMilli: bigint;
+          unitCostCents: bigint;
+        }>();
+        let revenueCents = 0n;
+        let costCents = 0n;
+        for (const item of items) {
+          const quantityMilli = quantityToMilli(item.quantity);
+          const unitPriceCents = moneyToCents(item.unitPrice);
+          const unitCostCents = moneyToCents(item.costPriceSnapshot);
+          revenueCents += multiplyCentsByMilli(unitPriceCents, quantityMilli);
+          costCents += multiplyCentsByMilli(unitCostCents, quantityMilli);
+          const key = `${item.productId}:${item.variantId ?? "base"}`;
+          const current = grouped.get(key);
+          if (current) current.quantityMilli += quantityMilli;
+          else grouped.set(key, {
+            productId: item.productId,
+            variantId: item.variantId,
+            quantityMilli,
+            unitCostCents,
+          });
+        }
+        if (revenueCents <= 0n) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Sales total must be greater than zero." });
+
+        const productIds = [...new Set([...grouped.values()].map(item => item.productId))];
+        const activeProducts = await tx.select({ productId: products.productId }).from(products)
+          .where(and(
+            inArray(products.productId, productIds),
+            eq(products.status, 1),
+            isNull(products.deletedAt),
+          )).for("update");
+        if (activeProducts.length !== productIds.length) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "One or more products on the invoice are no longer active." });
+        }
+        const stockAudit: { productId: number; variantId: number | null; quantity: string }[] = [];
+        for (const item of [...grouped.values()].sort((a, b) => a.productId - b.productId || (a.variantId ?? 0) - (b.variantId ?? 0))) {
+          const balanceConditions = [
+            eq(stockBalances.branchId, branch.branchId),
+            eq(stockBalances.warehouseId, sale.warehouseId),
+            eq(stockBalances.productId, item.productId),
+            item.variantId === null ? isNull(stockBalances.variantId) : eq(stockBalances.variantId, item.variantId),
+          ];
+          const [balance] = await tx.select().from(stockBalances)
+            .where(and(...balanceConditions)).for("update").limit(1);
+          const available = balance ? quantityToMilli(balance.quantityOnHand) : 0n;
+          if (!balance || available < item.quantityMilli) {
+            throw new TRPCError({
+              code: "PRECONDITION_FAILED",
+              message: `Insufficient stock for product ${item.productId}. Available: ${milliToQuantity(available)}; requested: ${milliToQuantity(item.quantityMilli)}.`,
+            });
+          }
+          const nextQuantity = available - item.quantityMilli;
+          await tx.update(stockBalances).set({ quantityOnHand: milliToQuantity(nextQuantity) })
+            .where(eq(stockBalances.stockId, balance.stockId));
+          await tx.insert(stockMovements).values({
+            branchId: branch.branchId,
+            warehouseId: sale.warehouseId,
+            productId: item.productId,
+            variantId: item.variantId,
+            movementType: "OUT",
+            quantity: milliToQuantity(item.quantityMilli),
+            unitCost: centsToMoney(item.unitCostCents),
+            referenceType: "SALE",
+            referenceId: sale.saleId,
+            movementDate: `${input.saleDate} 00:00:00`,
+            createdBy: ctx.user.id,
+            notes: `Finalized invoice ${sale.invoiceNumber}`,
+          });
+          stockAudit.push({
+            productId: item.productId,
+            variantId: item.variantId,
+            quantity: milliToQuantity(item.quantityMilli),
+          });
+        }
+
+        const accountCodes = costCents > 0n ? ["1200", "4000", "5000", "1300"] : ["1200", "4000"];
+        const accountRows = await tx.select({
+          accountId: chartOfAccounts.accountId,
+          accountCode: chartOfAccounts.accountCode,
+        }).from(chartOfAccounts).where(and(
+          eq(chartOfAccounts.branchId, branch.branchId),
+          inArray(chartOfAccounts.accountCode, accountCodes),
+          eq(chartOfAccounts.status, 1),
+          isNull(chartOfAccounts.deletedAt),
+        )).for("update");
+        const accountsByCode = new Map(accountRows.map(account => [account.accountCode, account.accountId]));
+        if (accountCodes.some(code => !accountsByCode.has(code))) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Configure active Accounts Receivable (1200), Sales Revenue (4000), Inventory (1300), and Cost of Goods Sold (5000) accounts before finalizing sales." });
+        }
+
+        const [journalResult] = await tx.insert(journalEntries).values({
+          branchId: branch.branchId,
+          fiscalYearId: fiscalYearRows[0].fiscalYearId,
+          accountingPeriodId: periodRows[0].periodId,
+          journalNumber,
+          journalDate: input.saleDate,
+          sourceType: "SALE_FINALIZATION",
+          sourceId: sale.saleId,
+          description: `Sales invoice ${sale.invoiceNumber}`,
+          postingStatus: "DRAFT",
+          createdBy: ctx.user.id,
+        });
+        const journalId = Number((journalResult as { insertId?: number }).insertId);
+        const total = centsToMoney(revenueCents);
+        const lines = [
+          { journalId, accountId: accountsByCode.get("1200")!, contactId: customerContactId, debit: total, credit: "0.00", description: `Invoice ${sale.invoiceNumber}` },
+          { journalId, accountId: accountsByCode.get("4000")!, contactId: customerContactId, debit: "0.00", credit: total, description: `Invoice ${sale.invoiceNumber}` },
+        ];
+        if (costCents > 0n) {
+          const cost = centsToMoney(costCents);
+          lines.push(
+            { journalId, accountId: accountsByCode.get("5000")!, contactId: null, debit: cost, credit: "0.00", description: `Cost of ${sale.invoiceNumber}` },
+            { journalId, accountId: accountsByCode.get("1300")!, contactId: null, debit: "0.00", credit: cost, description: `Cost of ${sale.invoiceNumber}` },
+          );
+        }
+        await tx.insert(journalLines).values(lines);
+        await tx.update(journalEntries).set({
+          postingStatus: "POSTED",
+          postedAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+        }).where(and(eq(journalEntries.journalId, journalId), eq(journalEntries.postingStatus, "DRAFT")));
+        await tx.update(sales).set({
+          saleDate: `${input.saleDate} 00:00:00`,
+          subtotal: total,
+          grandTotal: total,
+          paidAmount: "0.00",
+          dueAmount: total,
+          paymentStatus: "UNPAID",
+          saleStatus: "FINALIZED",
+          journalId,
+        }).where(and(eq(sales.saleId, sale.saleId), eq(sales.saleStatus, "DRAFT")));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "FINALIZED",
+          moduleName: "sales",
+          recordType: "sale",
+          recordId: String(sale.saleId),
+          newValues: {
+            invoiceNumber: sale.invoiceNumber,
+            journalNumber,
+            total,
+            costOfGoodsSold: centsToMoney(costCents),
+            stock: stockAudit,
+          },
+        });
+        return { saleId: sale.saleId, journalNumber, status: "FINALIZED" as const };
+      });
     }),
     list: erpProcedure("sales", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
@@ -1348,12 +1612,18 @@ export const erpRouter = router({
         if (!customer) throw new TRPCError({ code: "BAD_REQUEST", message: "Selected customer was not found." });
       }
       const productById = new Map(selectedProducts.map(product => [product.productId, product]));
-      const items = input.lines.map(line => {
+      const items = mergeDocumentLines(input.lines).map(line => {
         const product = productById.get(line.productId)!;
-        const unitPrice = Number(product.sellingPrice);
-        return { ...line, unitPrice, unitCost: Number(product.purchasePrice), lineTotal: Number((unitPrice * line.quantity).toFixed(2)) };
+        const unitPriceCents = moneyToCents(product.sellingPrice);
+        const unitCostCents = moneyToCents(product.purchasePrice);
+        return {
+          ...line,
+          unitPrice: centsToMoney(unitPriceCents),
+          unitCost: centsToMoney(unitCostCents),
+          lineTotal: centsToMoney(multiplyCentsByMilli(unitPriceCents, line.quantityMilli)),
+        };
       });
-      const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0);
+      const subtotal = items.reduce((sum, item) => sum + moneyToCents(item.lineTotal), 0n);
       return db.transaction(async tx => {
         const [result] = await tx.insert(sales).values({
           branchId: branch.branchId,
@@ -1361,21 +1631,21 @@ export const erpRouter = router({
           customerId: input.customerId ?? null,
           invoiceNumber: reference("INV"),
           saleDate: new Date().toISOString().slice(0, 19).replace("T", " "),
-          subtotal: decimal(subtotal),
-          grandTotal: decimal(subtotal),
-          dueAmount: decimal(subtotal),
+          subtotal: centsToMoney(subtotal),
+          grandTotal: centsToMoney(subtotal),
+          dueAmount: centsToMoney(subtotal),
           saleStatus: "DRAFT",
-          paymentStatus: subtotal > 0 ? "UNPAID" : "PAID",
+          paymentStatus: subtotal > 0n ? "UNPAID" : "PAID",
           createdBy: ctx.user.id,
         });
         const saleId = Number((result as { insertId?: number }).insertId);
         await tx.insert(saleItems).values(items.map(item => ({
           saleId,
           productId: item.productId,
-          quantity: String(item.quantity),
-          unitPrice: decimal(item.unitPrice),
-          lineTotal: decimal(item.lineTotal),
-          costPriceSnapshot: decimal(item.unitCost),
+          quantity: milliToQuantity(item.quantityMilli),
+          unitPrice: item.unitPrice,
+          lineTotal: item.lineTotal,
+          costPriceSnapshot: item.unitCost,
         })));
         const [created] = await tx.select().from(sales).where(eq(sales.saleId, saleId)).limit(1);
         return created;
@@ -1384,6 +1654,11 @@ export const erpRouter = router({
   }),
 
   purchases: router({
+    finalizationOptions: erpProcedure("purchases", "finalize").query(async () => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      return { periods: await getOpenAccountingPeriods(db, branch.branchId) };
+    }),
     paymentOptions: erpProcedure("purchases", "pay_supplier").query(async () => {
       const db = await requiredDb();
       const branch = await getDefaultBranch(db);
@@ -1410,6 +1685,236 @@ export const erpRouter = router({
           .orderBy(asc(paymentMethods.methodName)),
       ]);
       return { accounts, methods };
+    }),
+    finalize: erpProcedure("purchases", "finalize").input(z.object({
+      purchaseId: z.number().int().positive(),
+      purchaseDate: z.string().date(),
+    })).mutation(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const branch = await getDefaultBranch(db);
+      const journalNumber = reference("JRN");
+
+      return db.transaction(async tx => {
+        const [purchase] = await tx.select().from(purchaseInvoices).where(and(
+          eq(purchaseInvoices.purchaseId, input.purchaseId),
+          eq(purchaseInvoices.branchId, branch.branchId),
+          isNull(purchaseInvoices.deletedAt),
+        )).for("update").limit(1);
+        if (!purchase) throw new TRPCError({ code: "NOT_FOUND", message: "Purchase invoice was not found in the active branch." });
+        if (purchase.purchaseStatus !== "DRAFT" || purchase.journalId) {
+          throw new TRPCError({ code: "CONFLICT", message: "Only an unposted purchase draft can be finalized." });
+        }
+        const [supplier] = await tx.select({
+          contactId: contacts.contactId,
+        }).from(supplierProfiles).innerJoin(contacts, eq(supplierProfiles.contactId, contacts.contactId))
+          .where(and(
+            eq(supplierProfiles.supplierId, purchase.supplierId),
+            eq(contacts.branchId, branch.branchId),
+            eq(contacts.status, 1),
+            isNull(contacts.deletedAt),
+          )).for("update").limit(1);
+        if (!supplier) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The selected supplier is unavailable in the active branch." });
+
+        const items = await tx.select({
+          purchaseItemId: purchaseItems.purchaseItemId,
+          productId: purchaseItems.productId,
+          variantId: purchaseItems.variantId,
+          quantity: purchaseItems.quantity,
+          unitCost: purchaseItems.unitCost,
+          lineTotal: purchaseItems.lineTotal,
+        }).from(purchaseItems)
+          .where(eq(purchaseItems.purchaseId, purchase.purchaseId))
+          .orderBy(asc(purchaseItems.purchaseItemId))
+          .for("update");
+        if (!items.length) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "A purchase invoice must contain at least one line before finalization." });
+        const fiscalYearRows = await tx.select().from(fiscalYears).where(and(
+          eq(fiscalYears.branchId, branch.branchId),
+          eq(fiscalYears.status, "OPEN"),
+          lte(fiscalYears.startDate, input.purchaseDate),
+          gte(fiscalYears.endDate, input.purchaseDate),
+        )).for("update");
+        if (fiscalYearRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The purchase date must fall within exactly one open fiscal year." });
+        }
+        const periodRows = await tx.select().from(accountingPeriods).where(and(
+          eq(accountingPeriods.fiscalYearId, fiscalYearRows[0].fiscalYearId),
+          eq(accountingPeriods.periodStatus, "OPEN"),
+          lte(accountingPeriods.startDate, input.purchaseDate),
+          gte(accountingPeriods.endDate, input.purchaseDate),
+        )).for("update");
+        if (periodRows.length !== 1) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The purchase date must fall within exactly one open accounting period." });
+        }
+
+        const itemIds = items.map(item => item.purchaseItemId);
+        const receivedRows = await tx.select({
+          purchaseItemId: goodsReceiptItems.purchaseItemId,
+          receivedMilli: sql<string>`coalesce(sum(${goodsReceiptItems.quantityReceived}), 0)`,
+        }).from(goodsReceiptItems)
+          .innerJoin(goodsReceipts, eq(goodsReceipts.receiptId, goodsReceiptItems.receiptId))
+          .where(and(
+            inArray(goodsReceiptItems.purchaseItemId, itemIds),
+            eq(goodsReceipts.status, "RECEIVED"),
+          ))
+          .groupBy(goodsReceiptItems.purchaseItemId);
+        const receivedByItem = new Map(receivedRows.map(row => [row.purchaseItemId, quantityToMilli(row.receivedMilli)]));
+        const grouped = new Map<string, {
+          productId: number;
+          variantId: number | null;
+          quantityMilli: bigint;
+          receivedMilli: bigint;
+          unitCostCents: bigint;
+        }>();
+        let totalCents = 0n;
+        for (const item of items) {
+          const quantityMilli = quantityToMilli(item.quantity);
+          const unitCostCents = moneyToCents(item.unitCost);
+          const receivedMilli = receivedByItem.get(item.purchaseItemId) ?? 0n;
+          if (receivedMilli > quantityMilli) {
+            throw new TRPCError({ code: "CONFLICT", message: "Received stock exceeds the quantity on a purchase invoice line." });
+          }
+          const key = `${item.productId}:${item.variantId ?? "base"}`;
+          const current = grouped.get(key);
+          if (current) {
+            current.quantityMilli += quantityMilli;
+            current.receivedMilli += receivedMilli;
+          } else {
+            grouped.set(key, {
+              productId: item.productId,
+              variantId: item.variantId,
+              quantityMilli,
+              receivedMilli,
+              unitCostCents,
+            });
+          }
+          totalCents += moneyToCents(item.lineTotal);
+        }
+        if (totalCents <= 0n) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Purchase total must be greater than zero." });
+        const productIds = [...new Set([...grouped.values()].map(item => item.productId))];
+        const activeProducts = await tx.select({ productId: products.productId }).from(products)
+          .where(and(
+            inArray(products.productId, productIds),
+            eq(products.status, 1),
+            isNull(products.deletedAt),
+          )).for("update");
+        if (activeProducts.length !== productIds.length) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "One or more products on the invoice are no longer active." });
+        }
+        const [warehouse] = await tx.select({ warehouseId: warehouses.warehouseId }).from(warehouses)
+          .where(and(
+            eq(warehouses.warehouseId, purchase.warehouseId),
+            eq(warehouses.branchId, branch.branchId),
+            eq(warehouses.status, 1),
+            isNull(warehouses.deletedAt),
+          )).for("update").limit(1);
+        if (!warehouse) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The purchase warehouse is unavailable in the active branch." });
+
+        const stockAudit: { productId: number; variantId: number | null; quantity: string }[] = [];
+        for (const item of [...grouped.values()].sort((a, b) => a.productId - b.productId || (a.variantId ?? 0) - (b.variantId ?? 0))) {
+          const notYetReceived = item.quantityMilli - item.receivedMilli;
+          if (notYetReceived <= 0n) continue;
+          const balanceConditions = [
+            eq(stockBalances.branchId, branch.branchId),
+            eq(stockBalances.warehouseId, purchase.warehouseId),
+            eq(stockBalances.productId, item.productId),
+            item.variantId === null ? isNull(stockBalances.variantId) : eq(stockBalances.variantId, item.variantId),
+          ];
+          const [balance] = await tx.select().from(stockBalances)
+            .where(and(...balanceConditions)).for("update").limit(1);
+          if (balance) {
+            const nextQuantity = quantityToMilli(balance.quantityOnHand) + notYetReceived;
+            await tx.update(stockBalances).set({ quantityOnHand: milliToQuantity(nextQuantity) })
+              .where(eq(stockBalances.stockId, balance.stockId));
+          } else {
+            await tx.insert(stockBalances).values({
+              branchId: branch.branchId,
+              warehouseId: purchase.warehouseId,
+              productId: item.productId,
+              variantId: item.variantId,
+              quantityOnHand: milliToQuantity(notYetReceived),
+            });
+          }
+          await tx.insert(stockMovements).values({
+            branchId: branch.branchId,
+            warehouseId: purchase.warehouseId,
+            productId: item.productId,
+            variantId: item.variantId,
+            movementType: "IN",
+            quantity: milliToQuantity(notYetReceived),
+            unitCost: centsToMoney(item.unitCostCents),
+            referenceType: "PURCHASE",
+            referenceId: purchase.purchaseId,
+            movementDate: `${input.purchaseDate} 00:00:00`,
+            createdBy: ctx.user.id,
+            notes: `Finalized invoice ${purchase.purchaseInvoiceNumber}`,
+          });
+          stockAudit.push({
+            productId: item.productId,
+            variantId: item.variantId,
+            quantity: milliToQuantity(notYetReceived),
+          });
+        }
+        const accountRows = await tx.select({
+          accountId: chartOfAccounts.accountId,
+          accountCode: chartOfAccounts.accountCode,
+        }).from(chartOfAccounts).where(and(
+          eq(chartOfAccounts.branchId, branch.branchId),
+          inArray(chartOfAccounts.accountCode, ["1300", "2000"]),
+          eq(chartOfAccounts.status, 1),
+          isNull(chartOfAccounts.deletedAt),
+        )).for("update");
+        const accountsByCode = new Map(accountRows.map(account => [account.accountCode, account.accountId]));
+        if (!accountsByCode.has("1300") || !accountsByCode.has("2000")) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Configure active Inventory (1300) and Accounts Payable (2000) accounts before finalizing purchases." });
+        }
+        const [journalResult] = await tx.insert(journalEntries).values({
+          branchId: branch.branchId,
+          fiscalYearId: fiscalYearRows[0].fiscalYearId,
+          accountingPeriodId: periodRows[0].periodId,
+          journalNumber,
+          journalDate: input.purchaseDate,
+          sourceType: "PURCHASE_FINALIZATION",
+          sourceId: purchase.purchaseId,
+          description: `Purchase invoice ${purchase.purchaseInvoiceNumber}`,
+          postingStatus: "DRAFT",
+          createdBy: ctx.user.id,
+        });
+        const journalId = Number((journalResult as { insertId?: number }).insertId);
+        const total = centsToMoney(totalCents);
+        await tx.insert(journalLines).values([
+          { journalId, accountId: accountsByCode.get("1300")!, contactId: supplier.contactId, debit: total, credit: "0.00", description: `Invoice ${purchase.purchaseInvoiceNumber}` },
+          { journalId, accountId: accountsByCode.get("2000")!, contactId: supplier.contactId, debit: "0.00", credit: total, description: `Invoice ${purchase.purchaseInvoiceNumber}` },
+        ]);
+        await tx.update(journalEntries).set({
+          postingStatus: "POSTED",
+          postedAt: new Date().toISOString().slice(0, 19).replace("T", " "),
+        }).where(and(eq(journalEntries.journalId, journalId), eq(journalEntries.postingStatus, "DRAFT")));
+        await tx.update(purchaseInvoices).set({
+          purchaseDate: `${input.purchaseDate} 00:00:00`,
+          subtotal: total,
+          grandTotal: total,
+          paidAmount: "0.00",
+          dueAmount: total,
+          paymentStatus: "UNPAID",
+          purchaseStatus: "FINALIZED",
+          journalId,
+        }).where(and(eq(purchaseInvoices.purchaseId, purchase.purchaseId), eq(purchaseInvoices.purchaseStatus, "DRAFT")));
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          branchId: branch.branchId,
+          action: "FINALIZED",
+          moduleName: "purchases",
+          recordType: "purchase_invoice",
+          recordId: String(purchase.purchaseId),
+          newValues: {
+            invoiceNumber: purchase.purchaseInvoiceNumber,
+            journalNumber,
+            total,
+            stock: stockAudit,
+          },
+        });
+        return { purchaseId: purchase.purchaseId, journalNumber, status: "FINALIZED" as const };
+      });
     }),
     list: erpProcedure("purchases", "view").input(z.object({ search: z.string().trim().max(100).optional() }).optional()).query(async ({ input }) => {
       const db = await requiredDb();
@@ -1637,12 +2142,16 @@ export const erpRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "One or more selected products are unavailable." });
       }
       const productById = new Map(selectedProducts.map(product => [product.productId, product]));
-      const items = input.lines.map(line => {
+      const items = mergeDocumentLines(input.lines).map(line => {
         const product = productById.get(line.productId)!;
-        const unitCost = Number(product.purchasePrice);
-        return { ...line, unitCost, lineTotal: Number((unitCost * line.quantity).toFixed(2)) };
+        const unitCostCents = moneyToCents(product.purchasePrice);
+        return {
+          ...line,
+          unitCost: centsToMoney(unitCostCents),
+          lineTotal: centsToMoney(multiplyCentsByMilli(unitCostCents, line.quantityMilli)),
+        };
       });
-      const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0);
+      const subtotal = items.reduce((sum, item) => sum + moneyToCents(item.lineTotal), 0n);
       return db.transaction(async tx => {
         const [result] = await tx.insert(purchaseInvoices).values({
           branchId: branch.branchId,
@@ -1650,20 +2159,20 @@ export const erpRouter = router({
           warehouseId: warehouse.warehouseId,
           purchaseInvoiceNumber: reference("PINV"),
           purchaseDate: new Date().toISOString().slice(0, 19).replace("T", " "),
-          subtotal: decimal(subtotal),
-          grandTotal: decimal(subtotal),
-          dueAmount: decimal(subtotal),
+          subtotal: centsToMoney(subtotal),
+          grandTotal: centsToMoney(subtotal),
+          dueAmount: centsToMoney(subtotal),
           purchaseStatus: "DRAFT",
-          paymentStatus: subtotal > 0 ? "UNPAID" : "PAID",
+          paymentStatus: subtotal > 0n ? "UNPAID" : "PAID",
           createdBy: ctx.user.id,
         });
         const purchaseId = Number((result as { insertId?: number }).insertId);
         await tx.insert(purchaseItems).values(items.map(item => ({
           purchaseId,
           productId: item.productId,
-          quantity: String(item.quantity),
-          unitCost: decimal(item.unitCost),
-          lineTotal: decimal(item.lineTotal),
+          quantity: milliToQuantity(item.quantityMilli),
+          unitCost: item.unitCost,
+          lineTotal: item.lineTotal,
         })));
         const [created] = await tx.select().from(purchaseInvoices).where(eq(purchaseInvoices.purchaseId, purchaseId)).limit(1);
         return created;

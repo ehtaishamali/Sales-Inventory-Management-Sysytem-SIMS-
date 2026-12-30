@@ -30,8 +30,8 @@ the initial administrator using a strong password supplied interactively
 through environment variables (do not put it in a committed file):
 
 ```sh
-read -r -p 'Admin email: ' SIMS_ADMIN_EMAIL
-read -r -s -p 'Admin password (12+ characters): ' SIMS_ADMIN_PASSWORD
+read -r -p 'Admin email: ' ehtaishamali009@gmail.com
+read -r -s -p 'Admin password (12+ characters): ' Ali1122*@
 printf '\n'
 export SIMS_ADMIN_EMAIL SIMS_ADMIN_PASSWORD
 SIMS_ADMIN_NAME='SIMS Administrator' docker compose run --rm \

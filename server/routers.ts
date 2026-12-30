@@ -12,6 +12,8 @@ import { sdk } from "./_core/sdk";
 import { hashPassword, verifyPassword } from "./_core/passwords";
 import { authActionTokenTtlMs, createAuthActionToken, hashAuthActionToken, type AuthActionPurpose } from "./_core/authActionTokens";
 import { sendAuthActionEmail } from "./_core/authEmail";
+import { extractAuditRequestMeta } from "./_core/audit";
+import { buildPaginatedResult, normalizePageParams } from "./_core/pagination";
 
 const recordModule = z.enum(["inventory", "sales", "purchases", "contacts", "day-book", "expenses", "accounting", "administration"]);
 const recordStatus = z.enum(["Paid", "Pending", "Overdue", "Open", "Received", "Draft"]);
@@ -120,6 +122,7 @@ export const appRouter = router({
     })).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
       const normalizedEmail = input.email.toLowerCase();
+      const reqMeta = extractAuditRequestMeta(ctx.req);
       const now = new Date();
       const authenticatedUser = await db.transaction(async tx => {
         const matchingUsers = await tx.select().from(users)
@@ -128,16 +131,41 @@ export const appRouter = router({
           .for("update");
         if (matchingUsers.length !== 1) {
           await verifyPassword(input.password, await DUMMY_PASSWORD_HASH);
+          await tx.insert(auditLogs).values({
+            action: "LOGIN_FAILED",
+            moduleName: "auth_session",
+            recordType: "auth_session",
+            newValues: { email: normalizedEmail, reason: "UNKNOWN_ACCOUNT" },
+            ...reqMeta,
+          });
           return null;
         }
 
         const user = matchingUsers[0]!;
         if (!user.isActive || (user.loginMethod === "local" && !user.emailVerifiedAt)) {
           await verifyPassword(input.password, await DUMMY_PASSWORD_HASH);
+          await tx.insert(auditLogs).values({
+            userId: user.id,
+            action: "LOGIN_FAILED",
+            moduleName: "auth_session",
+            recordType: "auth_session",
+            recordId: String(user.id),
+            newValues: { email: normalizedEmail, reason: !user.isActive ? "ACCOUNT_INACTIVE" : "EMAIL_UNVERIFIED" },
+            ...reqMeta,
+          });
           return null;
         }
         if (user.lockedUntil && user.lockedUntil.getTime() > now.getTime()) {
           await verifyPassword(input.password, user.authPasswordHash ?? await DUMMY_PASSWORD_HASH);
+          await tx.insert(auditLogs).values({
+            userId: user.id,
+            action: "LOGIN_FAILED",
+            moduleName: "auth_session",
+            recordType: "auth_session",
+            recordId: String(user.id),
+            newValues: { email: normalizedEmail, reason: "ACCOUNT_LOCKED" },
+            ...reqMeta,
+          });
           return null;
         }
         const passwordMatches = user.authPasswordHash
@@ -154,6 +182,15 @@ export const appRouter = router({
               ? new Date(now.getTime() + LOCKOUT_MS)
               : null,
           }).where(eq(users.id, user.id));
+          await tx.insert(auditLogs).values({
+            userId: user.id,
+            action: "LOGIN_FAILED",
+            moduleName: "auth_session",
+            recordType: "auth_session",
+            recordId: String(user.id),
+            newValues: { email: normalizedEmail, reason: "INVALID_PASSWORD", failedLoginAttempts },
+            ...reqMeta,
+          });
           return null;
         }
 
@@ -162,6 +199,15 @@ export const appRouter = router({
           lockedUntil: null,
           lastSignedIn: now,
         }).where(eq(users.id, user.id));
+        await tx.insert(auditLogs).values({
+          userId: user.id,
+          action: "LOGIN_SUCCESS",
+          moduleName: "auth_session",
+          recordType: "auth_session",
+          recordId: String(user.id),
+          newValues: { email: user.email },
+          ...reqMeta,
+        });
         return user;
       });
 
@@ -193,7 +239,21 @@ export const appRouter = router({
         },
       };
     }),
-    logout: publicProcedure.mutation(({ ctx }) => {
+    logout: publicProcedure.mutation(async ({ ctx }) => {
+      if (ctx.user) {
+        const db = await getDb();
+        if (db) {
+          await db.insert(auditLogs).values({
+            userId: ctx.user.id,
+            action: "LOGOUT",
+            moduleName: "auth_session",
+            recordType: "auth_session",
+            recordId: String(ctx.user.id),
+            newValues: { email: ctx.user.email },
+            ...extractAuditRequestMeta(ctx.req),
+          }).catch(() => undefined);
+        }
+      }
       const cookieOptions = getSessionCookieOptions(ctx.req, { crossSite: ctx.user?.loginMethod !== "local" });
       ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
       return {
@@ -232,8 +292,9 @@ export const appRouter = router({
     }),
     verifyEmail: publicProcedure.input(z.object({
       token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
-    })).mutation(async ({ input }) => {
+    })).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
+      const reqMeta = extractAuditRequestMeta(ctx.req);
       const now = new Date();
       const tokenHash = hashAuthActionToken(input.token);
       const [candidate] = await db.select({
@@ -276,6 +337,7 @@ export const appRouter = router({
             recordType: "user",
             recordId: String(user.id),
             newValues: { email: user.email },
+            ...reqMeta,
           });
         }
         await tx.update(authActionTokens).set({ usedAt: now }).where(and(
@@ -293,8 +355,9 @@ export const appRouter = router({
     resetPassword: publicProcedure.input(z.object({
       token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
       password: z.string().min(12).max(256),
-    })).mutation(async ({ input }) => {
+    })).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
+      const reqMeta = extractAuditRequestMeta(ctx.req);
       const tokenHash = hashAuthActionToken(input.token);
       const now = new Date();
       const [candidate] = await db.select({
@@ -349,6 +412,7 @@ export const appRouter = router({
           recordType: "user",
           recordId: String(user.id),
           newValues: { email: user.email, sessionsRevoked: true },
+          ...reqMeta,
         });
         return true;
       });
@@ -360,19 +424,74 @@ export const appRouter = router({
   }),
   erp: erpRouter,
   records: router({
-    list: protectedProcedure.input(z.object({ module: recordModule.optional() }).optional()).query(async ({ ctx, input }) => {
+    list: protectedProcedure.input(z.object({
+      module: recordModule.optional(),
+      limit: z.number().int().min(1).max(500).default(250),
+      offset: z.number().int().min(0).default(0),
+    }).optional()).query(async ({ ctx, input }) => {
       const db = await requiredDb();
       const where = input?.module
         ? and(eq(businessRecords.userId, ctx.user.id), eq(businessRecords.module, input.module))
         : eq(businessRecords.userId, ctx.user.id);
-      return db.select().from(businessRecords).where(where).orderBy(desc(businessRecords.createdAt)).limit(250);
+      return db.select().from(businessRecords)
+        .where(where)
+        .orderBy(desc(businessRecords.createdAt), desc(businessRecords.id))
+        .limit(input?.limit ?? 250)
+        .offset(input?.offset ?? 0);
+    }),
+    page: protectedProcedure.input(z.object({
+      module: recordModule.optional(),
+      search: z.string().trim().max(120).optional(),
+      page: z.number().int().min(1).default(1),
+      pageSize: z.number().int().min(1).max(200).default(25),
+      cursor: z.number().int().positive().optional(),
+    }).optional()).query(async ({ ctx, input }) => {
+      const db = await requiredDb();
+      const { page, pageSize, offset } = normalizePageParams(input);
+      const conditions = [eq(businessRecords.userId, ctx.user.id)];
+      if (input?.module) conditions.push(eq(businessRecords.module, input.module));
+      if (input?.search) {
+        const pattern = `%${input.search}%`;
+        conditions.push(sql`(${businessRecords.title} LIKE ${pattern} OR ${businessRecords.reference} LIKE ${pattern})`);
+      }
+      const baseWhere = and(...conditions);
+      const cursorWhere = input?.cursor ? and(baseWhere, lt(businessRecords.id, input.cursor)) : baseWhere;
+
+      const [items, countRows] = await Promise.all([
+        db.select().from(businessRecords)
+          .where(cursorWhere)
+          .orderBy(desc(businessRecords.id))
+          .limit(pageSize)
+          .offset(input?.cursor ? 0 : offset),
+        db.select({ total: sql<number>`count(*)` })
+          .from(businessRecords)
+          .where(baseWhere),
+      ]);
+      const total = Number(countRows[0]?.total ?? 0);
+      const nextCursor = items.length === pageSize ? items[items.length - 1]?.id ?? null : null;
+      return {
+        ...buildPaginatedResult(items, total, page, pageSize),
+        nextCursor,
+      };
     }),
     create: protectedProcedure.input(recordInput).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
-      const [result] = await db.insert(businessRecords).values({ ...input, userId: ctx.user.id });
-      const id = Number((result as { insertId?: number }).insertId);
-      const [created] = await db.select().from(businessRecords).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id))).limit(1);
-      return created;
+      const reqMeta = extractAuditRequestMeta(ctx.req);
+      return db.transaction(async tx => {
+        const [result] = await tx.insert(businessRecords).values({ ...input, userId: ctx.user.id });
+        const id = Number((result as { insertId?: number }).insertId);
+        const [created] = await tx.select().from(businessRecords).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id))).limit(1);
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          action: "CREATED",
+          moduleName: "records",
+          recordType: "business_record",
+          recordId: String(id),
+          newValues: { module: input.module, reference: input.reference, amount: input.amount, status: input.status },
+          ...reqMeta,
+        });
+        return created;
+      });
     }),
     update: protectedProcedure.input(z.object({
       id: z.number().int().positive(),
@@ -382,16 +501,45 @@ export const appRouter = router({
       details: z.string().trim().max(2000).optional(),
     }).refine(data => Object.keys(data).length > 1, "Provide at least one field to update.")).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
+      const reqMeta = extractAuditRequestMeta(ctx.req);
       const { id, ...changes } = input;
-      await db.update(businessRecords).set(changes).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id)));
-      const [updated] = await db.select().from(businessRecords).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id))).limit(1);
-      if (!updated) throw new TRPCError({ code: "NOT_FOUND", message: "Record not found." });
-      return updated;
+      return db.transaction(async tx => {
+        const [existing] = await tx.select().from(businessRecords).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id))).limit(1).for("update");
+        if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Record not found." });
+        await tx.update(businessRecords).set(changes).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id)));
+        const [updated] = await tx.select().from(businessRecords).where(and(eq(businessRecords.id, id), eq(businessRecords.userId, ctx.user.id))).limit(1);
+        await tx.insert(auditLogs).values({
+          userId: ctx.user.id,
+          action: "UPDATED",
+          moduleName: "records",
+          recordType: "business_record",
+          recordId: String(id),
+          oldValues: { status: existing.status, title: existing.title, amount: existing.amount },
+          newValues: changes,
+          ...reqMeta,
+        });
+        return updated;
+      });
     }),
     remove: protectedProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
       const db = await requiredDb();
-      await db.delete(businessRecords).where(and(eq(businessRecords.id, input.id), eq(businessRecords.userId, ctx.user.id)));
-      return { success: true };
+      const reqMeta = extractAuditRequestMeta(ctx.req);
+      return db.transaction(async tx => {
+        const [existing] = await tx.select().from(businessRecords).where(and(eq(businessRecords.id, input.id), eq(businessRecords.userId, ctx.user.id))).limit(1).for("update");
+        await tx.delete(businessRecords).where(and(eq(businessRecords.id, input.id), eq(businessRecords.userId, ctx.user.id)));
+        if (existing) {
+          await tx.insert(auditLogs).values({
+            userId: ctx.user.id,
+            action: "REMOVED",
+            moduleName: "records",
+            recordType: "business_record",
+            recordId: String(input.id),
+            oldValues: { module: existing.module, reference: existing.reference, title: existing.title, amount: existing.amount },
+            ...reqMeta,
+          });
+        }
+        return { success: true };
+      });
     }),
   }),
 });

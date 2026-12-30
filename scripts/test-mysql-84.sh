@@ -62,6 +62,16 @@ CREATE DATABASE sims_test_fiscal_years;
 CREATE DATABASE sims_test_user_management;
 CREATE DATABASE sims_test_auth_actions;
 CREATE DATABASE sims_test_auth_migration;
+CREATE DATABASE sims_test_returns;
+CREATE DATABASE sims_test_expenses;
+CREATE DATABASE sims_test_account_transfers;
+CREATE DATABASE sims_test_capital;
+CREATE DATABASE sims_test_daybook_ops;
+CREATE DATABASE sims_test_variants;
+CREATE DATABASE sims_test_reports;
+CREATE DATABASE sims_test_pos;
+CREATE DATABASE sims_test_users_settings;
+CREATE DATABASE sims_test_audit_log;
 GRANT ALL PRIVILEGES ON sims_test_authorization.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_safe_errors.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_stock.* TO '$mysql_user'@'%';
@@ -73,6 +83,16 @@ GRANT ALL PRIVILEGES ON sims_test_fiscal_years.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_user_management.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_auth_actions.* TO '$mysql_user'@'%';
 GRANT ALL PRIVILEGES ON sims_test_auth_migration.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_returns.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_expenses.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_account_transfers.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_capital.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_daybook_ops.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_variants.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_reports.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_pos.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_users_settings.* TO '$mysql_user'@'%';
+GRANT ALL PRIVILEGES ON sims_test_audit_log.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_stock.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_accounting.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_payments.* TO '$mysql_user'@'%';
@@ -80,6 +100,16 @@ GRANT TRIGGER ON sims_test_finalization.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_fiscal_years.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_user_management.* TO '$mysql_user'@'%';
 GRANT TRIGGER ON sims_test_auth_actions.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_returns.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_expenses.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_account_transfers.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_capital.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_daybook_ops.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_variants.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_reports.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_pos.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_users_settings.* TO '$mysql_user'@'%';
+GRANT TRIGGER ON sims_test_audit_log.* TO '$mysql_user'@'%';
 "
 
 run_test() {
@@ -106,5 +136,15 @@ run_test sims_test_finalization scripts/test-erp-finalization.ts
 run_test sims_test_fiscal_years scripts/test-erp-fiscal-years.ts
 run_test sims_test_user_management scripts/test-erp-user-management.ts
 run_test sims_test_auth_actions scripts/test-erp-auth-actions.ts
+run_test sims_test_returns scripts/test-erp-returns.ts
+run_test sims_test_expenses scripts/test-erp-expenses.ts
+run_test sims_test_account_transfers scripts/test-erp-account-transfers.ts
+run_test sims_test_capital scripts/test-erp-capital.ts
+run_test sims_test_daybook_ops scripts/test-erp-daybook-ops.ts
+run_test sims_test_variants scripts/test-erp-variants-conversions.ts
+run_test sims_test_reports scripts/test-erp-reports.ts
+run_test sims_test_pos scripts/test-erp-pos.ts
+run_test sims_test_users_settings scripts/test-erp-users-settings.ts
+run_test sims_test_audit_log scripts/test-erp-audit-log.ts
 
 echo "All SIMS MySQL 8.4 integration tests passed."

@@ -668,6 +668,8 @@ export const productVariants = mysqlTable("product_variants", {
 	variantId: bigint("variant_id", { mode: "number", unsigned: true }).autoincrement().notNull(),
 	productId: bigint("product_id", { mode: "number", unsigned: true }).notNull(),
 	variantName: varchar("variant_name", { length: 150 }).notNull(),
+	sizeLabel: varchar("size_label", { length: 64 }),
+	colorLabel: varchar("color_label", { length: 64 }),
 	variantSku: varchar("variant_sku", { length: 100 }).notNull(),
 	barcode: varchar({ length: 100 }),
 	purchasePrice: decimal("purchase_price", { precision: 15, scale: 2 }).default('0.00').notNull(),
@@ -772,6 +774,9 @@ export const purchaseItems = mysqlTable("purchase_items", {
 	purchaseId: bigint("purchase_id", { mode: "number", unsigned: true }).notNull(),
 	productId: bigint("product_id", { mode: "number", unsigned: true }).notNull(),
 	variantId: bigint("variant_id", { mode: "number", unsigned: true }),
+	unitId: bigint("unit_id", { mode: "number", unsigned: true }),
+	unitQuantity: decimal("unit_quantity", { precision: 15, scale: 3 }),
+	conversionFactor: decimal("conversion_factor", { precision: 15, scale: 3 }).default('1.000').notNull(),
 	quantity: decimal({ precision: 15, scale: 3 }).notNull(),
 	unitCost: decimal("unit_cost", { precision: 15, scale: 2 }).notNull(),
 	discount: decimal({ precision: 15, scale: 2 }).default('0.00').notNull(),
@@ -785,6 +790,7 @@ export const purchaseItems = mysqlTable("purchase_items", {
 
 	foreignKey({ columns: [table.productId], foreignColumns: [products.productId], name: "fk_purchase_items_product" }),
 	foreignKey({ columns: [table.purchaseId], foreignColumns: [purchaseInvoices.purchaseId], name: "fk_purchase_items_purchase" }).onDelete("cascade"),
+	foreignKey({ columns: [table.unitId], foreignColumns: [units.unitId], name: "fk_purchase_items_unit" }),
 	foreignKey({ columns: [table.variantId], foreignColumns: [productVariants.variantId], name: "fk_purchase_items_variant" }),]);
 
 export const goodsReceiptItems = mysqlTable("goods_receipt_items", {
@@ -1010,6 +1016,9 @@ export const saleItems = mysqlTable("sale_items", {
 	saleId: bigint("sale_id", { mode: "number", unsigned: true }).notNull(),
 	productId: bigint("product_id", { mode: "number", unsigned: true }).notNull(),
 	variantId: bigint("variant_id", { mode: "number", unsigned: true }),
+	unitId: bigint("unit_id", { mode: "number", unsigned: true }),
+	unitQuantity: decimal("unit_quantity", { precision: 15, scale: 3 }),
+	conversionFactor: decimal("conversion_factor", { precision: 15, scale: 3 }).default('1.000').notNull(),
 	quantity: decimal({ precision: 15, scale: 3 }).notNull(),
 	unitPrice: decimal("unit_price", { precision: 15, scale: 2 }).notNull(),
 	discount: decimal({ precision: 15, scale: 2 }).default('0.00').notNull(),
@@ -1024,6 +1033,7 @@ export const saleItems = mysqlTable("sale_items", {
 
 	foreignKey({ columns: [table.productId], foreignColumns: [products.productId], name: "fk_sale_items_product" }),
 	foreignKey({ columns: [table.saleId], foreignColumns: [sales.saleId], name: "fk_sale_items_sale" }).onDelete("cascade"),
+	foreignKey({ columns: [table.unitId], foreignColumns: [units.unitId], name: "fk_sale_items_unit" }),
 	foreignKey({ columns: [table.variantId], foreignColumns: [productVariants.variantId], name: "fk_sale_items_variant" }),]);
 
 export const salePayments = mysqlTable("sale_payments", {
@@ -1332,6 +1342,25 @@ export const units = mysqlTable("units", {
 	primaryKey({ columns: [table.unitId], name: "units_unit_id"}),
 	unique("uq_units_name").on(table.unitName),
 ]);
+
+export const unitConversions = mysqlTable("unit_conversions", {
+	conversionId: bigint("conversion_id", { mode: "number", unsigned: true }).autoincrement().notNull(),
+	productId: bigint("product_id", { mode: "number", unsigned: true }),
+	fromUnitId: bigint("from_unit_id", { mode: "number", unsigned: true }).notNull(),
+	toUnitId: bigint("to_unit_id", { mode: "number", unsigned: true }).notNull(),
+	conversionFactor: decimal("conversion_factor", { precision: 15, scale: 3 }).notNull(),
+	status: tinyint().default(1).notNull(),
+	createdAt: timestamp("created_at", { mode: 'date' }).default(sql`(CURRENT_TIMESTAMP)`).notNull(),
+},
+(table) => [
+	index("idx_unit_conversions_lookup").on(table.productId, table.fromUnitId, table.toUnitId, table.status),
+	primaryKey({ columns: [table.conversionId], name: "unit_conversions_conversion_id"}),
+	check("chk_unit_conversion_units", sql`(\`from_unit_id\` <> \`to_unit_id\`)`),
+	check("chk_unit_conversion_factor", sql`(\`conversion_factor\` > 0)`),
+
+	foreignKey({ columns: [table.productId], foreignColumns: [products.productId], name: "fk_unit_conversions_product" }).onDelete("cascade"),
+	foreignKey({ columns: [table.fromUnitId], foreignColumns: [units.unitId], name: "fk_unit_conversions_from" }),
+	foreignKey({ columns: [table.toUnitId], foreignColumns: [units.unitId], name: "fk_unit_conversions_to" }),]);
 
 export const userPermissions = mysqlTable("user_permissions", {
 	userPermissionId: bigint("user_permission_id", { mode: "number", unsigned: true }).autoincrement().notNull(),
